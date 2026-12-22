@@ -7,8 +7,9 @@ what the market did in the following candles:
 - AUC: probability that a forecast ranks a good outcome above a bad one (0.5 = a coin).
 - Predicted vs real frequency: are the probabilities calibrated?
 
-Forecasts one candle apart share most of their outcome window, so the confidence interval
-resamples blocks of consecutive forecasts and the sample is counted in independent windows.
+Forecasts one candle apart share most of their outcome window, and those of two coins on the
+same day move together, so the confidence interval resamples whole stretches of time and the
+sample is counted in independent windows.
 """
 
 from __future__ import annotations
@@ -120,8 +121,12 @@ def auc(scores: Sequence[float], labels: Sequence[bool]) -> float | None:
 
 
 def _interval(rows: Sequence[Scored], statistic: Callable[[Sequence[Scored]], float | None],
-              block: int, seed: int = 1) -> tuple[float, float] | None:
-    blocks = [rows[i:i + block] for i in range(0, len(rows), block)]
+              stretch_ms: int, seed: int = 1) -> tuple[float, float] | None:
+    """95 % block bootstrap interval; a block is everything forecast within ``stretch_ms``."""
+    by_stretch: dict[int, list[Scored]] = {}
+    for r in rows:
+        by_stretch.setdefault((r.forecast.ts - rows[0].forecast.ts) // stretch_ms, []).append(r)
+    blocks = list(by_stretch.values())
     if len(blocks) < 5:
         return None
     rng = random.Random(seed)
@@ -145,11 +150,12 @@ def _buy_auc(rows: Sequence[Scored]) -> float | None:
 
 
 def evaluate_skill(rows: Sequence[Scored], tf_ms: int, horizon: int = HORIZON_CANDLES) -> SkillReport:
+    """``rows`` oldest first; several journals may be mixed if they share the timeframe."""
     windows, last = 0, None
     for r in rows:
         if last is None or r.forecast.ts >= last + horizon * tf_ms:
             windows, last = windows + 1, r.forecast.ts
-    interval = _interval(rows, _buy_auc, block=4 * horizon)
+    interval = _interval(rows, _buy_auc, stretch_ms=4 * horizon * tf_ms)
     if windows < MIN_WINDOWS or interval is None:
         verdict = NOT_ENOUGH
     else:

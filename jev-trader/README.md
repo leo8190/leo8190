@@ -124,7 +124,7 @@ mercado bajista:
 |---|---:|---:|
 | Toca primero la ganancia | 27 % | 7 % |
 | Toca primero el stop | 47 % | 43 % |
-| Capacidad de separar compras buenas de malas (AUC; 0,50 = azar) | | 0,48 (0,38 a 0,56) |
+| Capacidad de separar compras buenas de malas (AUC; 0,50 = azar) | | 0,48 (0,40 a 0,55) |
 
 Por eso en `jev trend` Jev es un **observador**: responde todos los días y su pronóstico se guarda, pero no
 puede comprar, vetar ni vender. Si algún día `jev skill` dice `acierta` con velas diarias, se puede evaluar

@@ -85,6 +85,13 @@ def test_verdict_separates_skill_from_luck():
     assert "NO ACIERTA" in render_skill(lucky) and "0,50 = azar" in render_skill(lucky)
 
 
+def test_a_second_coin_on_the_same_days_adds_no_certainty():
+    one = rows(960, 0.3)
+    alone, twice = evaluate_skill(one, H), evaluate_skill([r for r in one for _ in range(2)], H)
+    assert (twice.windows, twice.auc) == (alone.windows, pytest.approx(alone.auc))
+    assert (twice.auc_low, twice.auc_high) == pytest.approx((alone.auc_low, alone.auc_high))
+
+
 def test_overlapping_forecasts_do_not_count_as_a_sample():
     report = evaluate_skill(rows(300, 1.0), H)  # a perfect forecaster, but only 25 separate windows
     assert report.windows == 25 and report.verdict == NOT_ENOUGH
