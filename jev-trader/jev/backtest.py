@@ -272,7 +272,7 @@ def _maybe_switch_to_rules(run: _Run, max_llm_calls: int | None, candle: Candle)
 
 
 def _final_warnings(run: _Run, engine_name: str, historical_data: bool) -> None:
-    uses_llm = engine_name != "rules"
+    uses_llm = engine_name not in ("rules", "trend")
     if uses_llm and historical_data:
         run.warnings.insert(0, (
             "Contaminación por look-ahead: el LLM pudo haber visto este período histórico durante su "

@@ -325,6 +325,11 @@ class Journal:
         out["risk_reasons"] = json.loads(out["risk_reasons"] or "[]")
         return out
 
+    def reasonings(self, symbol: str) -> list[tuple[int, float, str]]:
+        """(ts, price, reasoning) of every decision on ``symbol``, oldest first."""
+        rows = self._query("SELECT ts, price, reasoning FROM decisions WHERE symbol = ? ORDER BY ts, id", (symbol,))
+        return [(int(r["ts"]), float(r["price"]), r["reasoning"] or "") for r in rows]
+
     def trades(self) -> list[TradeRecord]:
         rows = self._query(
             f"SELECT {', '.join(_TRADE_COLUMNS)} FROM trades ORDER BY exit_time, id"

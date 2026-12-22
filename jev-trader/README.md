@@ -1,9 +1,18 @@
 # Jev Trader
 
-Bot de trading de criptomonedas **spot** que usa **Jev** (el modelo *System One* de TypeSafe AI) como
-cerebro de decisión rápida, un **motor de reglas determinista** como primera etapa y un **gestor de
-riesgo estricto que siempre tiene la última palabra**. Por defecto opera en **paper trading** (dinero simulado) y, si se activa el
-modo live, en la **testnet** del exchange.
+Bot de trading de criptomonedas **spot** con motores de decisión intercambiables (tendencia diaria, reglas
+intradía, y **Jev**, el modelo *System One* de TypeSafe AI) y un **gestor de riesgo estricto que siempre
+tiene la última palabra**. Por defecto opera en **paper trading** (dinero simulado) y, si se activa el modo
+live, en la **testnet** del exchange.
+
+**Estado (diciembre de 2026).** Lo que hay que correr es `jev trend`, y solo en simulación:
+
+| Estrategia | Evidencia después de costos | Veredicto |
+|---|---|---|
+| `jev trend`: tendencia diaria en BTC y ETH | 2018-2026: +13,7 % anual, caída máxima 15 %. **2025-2026: −4,6 %** (mantener: −54 %) | Candidata, **sin confirmar** |
+| `rules` en 1h | 2020-2026: −0,24 % (BTC) y −0,22 % (ETH) por operación, en más de 1.500 operaciones por par | **Pierde** |
+| `hybrid` en 1h (reglas + Jev) | Paper del 01/10 al 22/12/2026: 22 operaciones, 4 ganadoras, −2,3 % | Pierde |
+| Pronósticos de Jev en 1h | 1.441 en vivo: no distinguen una compra buena de una mala | **No acierta** |
 
 > **Aviso:** Jev Trader es un proyecto educativo y experimental. **No es asesoramiento financiero** ni promete
 > ganancias. Operar criptomonedas puede hacerte perder todo el capital. Si lo usás con dinero real, es
@@ -13,12 +22,13 @@ modo live, en la **testnet** del exchange.
 
 ## Qué hace
 
-- **Decide en cada vela cerrada** (por defecto BTC/USDT, 5 minutos) si comprar, vender o esperar. Con Jev
-  conviene 1 hora: en 5m el costo de operar se come el take-profit y Jev casi nunca compra (ver
-  [Qué respondió Jev con datos reales](#qué-respondió-jev-con-datos-reales-octubre-de-2026)).
-- **Cuatro motores de decisión** intercambiables:
-  - `hybrid` (el valor por defecto): las reglas proponen y **Jev confirma**. Sin confirmación no hay
-    entrada; las salidas nunca esperan al modelo.
+- **Decide en cada vela cerrada** si comprar, vender o esperar: una vez por día con `jev trend`, o en el
+  timeframe que elijas con los motores intradía.
+- **Cinco motores de decisión** intercambiables:
+  - `trend` (**recomendado**, comando propio `jev trend`): seguimiento de tendencia en velas diarias, varios
+    pares, tamaño según la volatilidad. Jev da su pronóstico pero no vota.
+  - `hybrid` (el valor por defecto de `jev paper`): las reglas proponen y **Jev confirma**. Sin confirmación
+    no hay entrada; las salidas nunca esperan al modelo.
   - `jev`: Jev decide solo, en cada vela, con preguntas tipadas sobre el estado del mercado en JSON.
   - `rules`: tendencia con EMA 9/21/50, MACD y RSI. Es determinista, instantáneo y gratis.
   - `claude` (opcional): Claude Haiku 4.5 recibe un snapshot compacto y responde con *structured
@@ -32,7 +42,127 @@ modo live, en la **testnet** del exchange.
   operaciones.
 - **Journal SQLite**: guarda cada decisión, orden ejecutada (fill), operación, punto de equity y
   evento, y persiste el estado para reanudar después de un reinicio.
-- **CLI** `jev` con los comandos `backtest`, `decide`, `paper`, `live`, `download` y `status`.
+- **Mide antes de creer**: `jev evaluate` (¿la estrategia gana después de costos?) y `jev skill` (¿los
+  pronósticos de Jev aciertan?).
+- **Corre solo**: reintenta ante cortes de red sin perder la vela, reanuda después de un reinicio y `jev
+  health` avisa si una sesión se quedó parada.
+
+## Tendencia diaria (`jev trend`)
+
+```bash
+jev trend                              # paper: 1.000 USDT simulados, mitad BTC y mitad ETH
+jev trend --testnet --capital 1000     # órdenes de prueba en la testnet (necesita sus claves)
+jev health                             # ¿está al día? ¿cuánto lleva ganado o perdido?
+```
+
+Nueve modelos independientes, uno por ventana (5, 10, 20, 30, 60, 90, 150, 250 y 360 días). Cada uno:
+
+- **compra** cuando el cierre es el máximo de sus últimos N cierres;
+- **vende** cuando el cierre cae hasta su stop: el punto medio del canal de N días, que solo puede subir.
+
+```
+peso = (modelos comprados / 9) × mínimo(25 % / volatilidad anual de 90 días, 1)
+```
+
+La posición se ajusta a ese peso una vez por día (cierre de las 00:00 UTC), y solo si está desviada más de
+un 20 %. Los parámetros salen de un trabajo publicado (Zarattini, Pagani y Barbon, 2025, *Catching Crypto
+Trends*); no se ajustaron con estos datos. Como todo se recalcula desde los cierres, un reinicio o un día con
+la computadora apagada no desvía la estrategia.
+
+### Qué tan buena es
+
+Historia real de Binance, 0,15 % de costo por lado, BTC y ETH en partes iguales (`jev evaluate --engine
+trend`):
+
+| Año | Estrategia | Comprar y mantener |
+|---|---:|---:|
+| 2018 (desde agosto) | −1,6 % | −50,0 % |
+| 2019 | +21,9 % | +54,6 % |
+| 2020 | +48,6 % | +346,2 % |
+| 2021 | +25,0 % | +173,7 % |
+| 2022 | −6,6 % | −66,2 % |
+| 2023 | +17,9 % | +117,4 % |
+| 2024 | +25,0 % | +82,5 % |
+| **2025** | **−1,8 %** | **−8,3 %** |
+| **2026** (al 21/12) | **−3,2 %** | **−49,1 %** |
+| Total | +191,6 % (13,7 % anual), caída máx. 15,2 % | +491,0 %, caída máx. 76,8 % |
+
+- **No pasó su propia prueba.** Antes de mirar 2025-2026 se fijó un criterio: no perder plata en ese período
+  ni con costos dobles. Perdió 4,6 % (6,4 % con costos dobles). Protegió el capital en una caída de más de la
+  mitad del mercado, pero no ganó.
+- Los años hasta 2024 los conocían los autores del trabajo: solo 2025-2026 es una prueba independiente.
+- Está invertida en promedio el 16 % del capital. Gana en mercados alcistas largos y pierde de a poco en los
+  laterales. En una subida fuerte rinde mucho menos que comprar y mantener.
+- Con 1.000 USDT, el promedio histórico son unos 135 USDT por año, con años negativos. **No es un ingreso.**
+
+### Límites propios
+
+`jev trend` ignora `JEV_TIMEFRAME` y los límites intradía (`JEV_MAX_POSITION_PCT`, etc.), que la romperían.
+Usa los suyos: sin tope de posición por debajo del 100 %, kill switch de 10 % diario y 30 % desde el máximo,
+bastante más allá de su peor día (−6,1 %) y su peor caída por moneda (−19,5 %) entre 2018 y 2026. Se cambian con
+`JEV_TREND_MAX_DRAWDOWN_PCT` y similares. No usa stops intradía: sale en el cierre diario, así que una caída
+dentro del día se absorbe entera.
+
+**No tiene modo de dinero real.** `--testnet` siempre va a la testnet, aunque el resto de la configuración
+diga otra cosa. Las señales salen del mercado real también ahí: las velas de la testnet tienen mechas que
+nunca existieron (10 de los 11 stops que dispararon entre octubre y diciembre de 2026 eran falsos). Por eso la
+testnet sirve para probar el envío de órdenes, no para medir ganancias.
+
+## ¿Jev acierta? (`jev skill`)
+
+Cada pronóstico queda guardado antes de que se sepa el resultado, así que el journal es un examen limpio del
+modelo. `jev skill` lo corrige con las velas que vinieron después:
+
+```bash
+jev skill --journal jev_paper_1h.sqlite3
+```
+
+Resultado del 22/12/2026, BTC/USDT en 1h, 1.441 pronósticos (136 ventanas independientes de 12 h) en un
+mercado bajista:
+
+| | Predijo | Pasó |
+|---|---:|---:|
+| Toca primero la ganancia | 27 % | 7 % |
+| Toca primero el stop | 47 % | 43 % |
+| Capacidad de separar compras buenas de malas (AUC; 0,50 = azar) | | 0,48 (0,38 a 0,56) |
+
+Por eso en `jev trend` Jev es un **observador**: responde todos los días y su pronóstico se guarda, pero no
+puede comprar, vetar ni vender. Si algún día `jev skill` dice `acierta` con velas diarias, se puede evaluar
+darle voto; con una ventana de 12 días hace falta alrededor de un año de datos. `JEV_TREND_SHADOW=none` lo
+apaga.
+
+## Dejarlo corriendo solo (macOS)
+
+Un LaunchAgent lo arranca al iniciar sesión y lo levanta si se cae. Guardá esto como
+`~/Library/LaunchAgents/com.ejemplo.jevtrader.trend.plist`, con tus rutas:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.ejemplo.jevtrader.trend</string>
+  <key>ProgramArguments</key><array>
+    <string>/RUTA/jev-trader/.venv/bin/python</string><string>-m</string><string>jev</string><string>trend</string>
+  </array>
+  <key>WorkingDirectory</key><string>/RUTA/jev-trader</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>300</integer>
+  <key>StandardOutPath</key><string>/RUTA/jev-trader/logs/trend.log</string>
+  <key>StandardErrorPath</key><string>/RUTA/jev-trader/logs/trend.log</string>
+</dict></plist>
+```
+
+```bash
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.ejemplo.jevtrader.trend.plist   # arrancar
+launchctl bootout gui/$(id -u)/com.ejemplo.jevtrader.trend                                   # detener
+```
+
+- Si la computadora está apagada o dormida al cierre del día, la vela se procesa al volver. Probado sobre
+  2018-2024, decidir un día tarde baja poco el resultado (Sharpe de 1,37 a 1,27).
+- `jev health` sale con código `1` si una sesión está atrasada, si saltó un kill switch o si falló una orden.
+  Con `--notify` muestra una notificación de macOS y con `--wait 20` le da 20 minutos para ponerse al día
+  después de despertar: sirve para otro LaunchAgent con `StartCalendarInterval` una vez por día.
 
 ## Arquitectura
 
@@ -53,7 +183,7 @@ modo live, en la **testnet** del exchange.
   |  1. Salidas protectoras: stop / take-profit     <- sin modelo   |
   |  2. Marca de equity + kill switch (pérdida      <- sin modelo   |
   |     diaria, drawdown) y cierre forzado                          |
-  |  3. Motor de decisión: hybrid (reglas + Jev) | jev | rules | claude |
+  |  3. Motor: trend | hybrid (reglas + Jev) | jev | rules | claude |
   |        (si falla o se agota el presupuesto -> HOLD)             |
   |  4. RiskManager: aprueba, achica o rechaza      <- última       |
   |                                                    palabra      |
@@ -67,15 +197,20 @@ modo live, en la **testnet** del exchange.
 | `jev/models.py`, `jev/config.py` | Contratos compartidos (pydantic) y configuración desde el entorno |
 | `jev/market/` | Fuentes de datos: `CcxtMarket`, `CsvMarket`, `SyntheticMarket` (regímenes alcista, bajista y lateral) |
 | `jev/indicators.py`, `jev/features.py` | Indicadores puros y construcción del `MarketSnapshot` |
-| `jev/brain/` | Motores `rules`, `claude`, `hybrid` y `jev`, y su fábrica |
+| `jev/brain/` | Motores `trend`, `rules`, `claude`, `hybrid` y `jev`, y su fábrica |
 | `jev/risk.py`, `jev/portfolio.py` | Gestión de riesgo, kill switches, contabilidad de la posición |
 | `jev/execution/` | `PaperBroker` (slippage y comisiones) y `CcxtBroker` (órdenes reales, testnet por defecto) |
-| `jev/engine.py` | Bucle en tiempo real (paper y live) |
+| `jev/engine.py` | Bucle en tiempo real (paper y live), uno o varios pares, con reintentos |
+| `jev/evaluate.py`, `jev/skill.py`, `jev/health.py` | Ventaja de la estrategia, aciertos de Jev y estado de las sesiones |
+| `jev/lock.py`, `jev/secure.py` | Un solo bot por journal; lanzador con claves de 1Password |
 | `jev/backtest.py` | Backtester sin look-ahead que reutiliza el mismo riesgo, portfolio y broker simulado |
 | `jev/journal.py`, `jev/metrics.py`, `jev/report.py` | Journal, métricas (Sharpe, Sortino, drawdown…) e informe HTML |
 | `jev/cli.py` | Línea de comandos |
 
 ## Cómo se toma una decisión
+
+Con los motores intradía (`trend` usa los mismos pasos, salvo que propone un **peso** en vez de un stop y el
+RiskManager calcula la orden que lleva la posición a ese peso):
 
 1. Llegan solo **velas cerradas**; la vela que todavía se está formando nunca se usa.
 2. Se calculan los indicadores sobre una ventana fija de historia (`JEV_HISTORY_CANDLES`, 200 por
@@ -143,7 +278,8 @@ Prueba con BTC/USDT de Binance posterior al lanzamiento de Jev (sin contaminaci�
   respondía ~0,4 en cualquier mercado, y como la confianza era `min(p(BUY), esa respuesta)`, nunca llegaba
   a 0,6: el bot no podía abrir posiciones.
 
-Para hacer paper trading con Jev conviene `JEV_TIMEFRAME=1h`.
+Para hacer paper trading con Jev conviene `JEV_TIMEFRAME=1h`. Después de casi tres meses en vivo, el
+resultado fue negativo: ver [¿Jev acierta?](#jev-acierta-jev-skill).
 
 ### Por qué híbrido por defecto
 
@@ -209,11 +345,13 @@ jev decide --synthetic --engine jev       # solo Jev
 jev decide --synthetic --engine rules
 
 # 3) Paper trading
+jev trend                                                          # recomendado: tendencia diaria, BTC y ETH
 jev paper --synthetic --fast --max-iterations 200 --engine rules   # simulación offline acelerada
 jev paper                                                          # precios reales, dinero simulado
-JEV_TIMEFRAME=1h jev paper --journal jev_paper_1h.sqlite3          # recomendado con Jev (ver abajo)
+JEV_TIMEFRAME=1h jev paper --journal jev_paper_1h.sqlite3          # reglas + Jev en 1h (perdió, ver arriba)
 
 # 4) Estado, journal e informe del forward test
+jev health                                  # sesiones de `jev trend`
 jev status
 jev report --journal jev_paper_1h.sqlite3   # -> reports/forward-jev_paper_1h.html
 ```
@@ -249,13 +387,17 @@ Preparación de una sola vez:
 
 ```bash
 .venv/bin/python -m jev.secure doctor
+.venv/bin/python -m jev.secure trend                          # tendencia diaria, paper
+.venv/bin/python -m jev.secure trend-testnet --capital 1000   # tendencia diaria, TESTNET
 .venv/bin/python -m jev.secure paper
 .venv/bin/python -m jev.secure live       # TESTNET; termina después de una iteración
 ```
 
-Paper/doctor sólo cargan la clave de TypeSafe; live carga además las dos claves de Binance testnet.
+Paper/trend/doctor sólo cargan la clave de TypeSafe; live y trend-testnet cargan además las dos claves de
+Binance testnet.
 El token de la cuenta de servicio sólo se entrega a `op`: se elimina del entorno antes de arrancar el bot.
-El lanzador fuerza el motor híbrido con Jev, y `live` siempre fuerza `JEV_MODE=live`,
+El lanzador fuerza el motor (`trend` en los dos comandos de tendencia, híbrido con Jev en el resto), y los
+modos de testnet siempre fuerzan `JEV_MODE=live`,
 `JEV_USE_TESTNET=true` y una confirmación de dinero real vacía. No permite mainnet ni flags de depuración.
 La prueba live usa su propio journal `jev_testnet.sqlite3` y un capital máximo inicial de prueba de
 100 USDT en el ejemplo. Con `--max-iterations N` se puede acotar la duración de paper o live.
@@ -326,6 +468,8 @@ testnet) no las gestiona ni les pone stop, y `jev live` lo avisa al arrancar.
   la compra, no desde el cierre de la vela.
 - **Una posición por par**: `jev live` no arranca si otra sesión del mismo exchange y par (con otro
   `JEV_TIMEFRAME`) tiene una posición abierta, para que no quede sin stop.
+- **Un solo bot por journal**: un segundo proceso sobre el mismo journal no arranca, así que un reinicio nunca
+  duplica órdenes. El bloqueo se libera solo si el proceso muere.
 - **Spot, solo largo y sin apalancamiento**: SELL solo reduce una posición existente.
 
 ## Configuración
@@ -338,7 +482,11 @@ de configuración, nunca un `false` silencioso.
 | Variable | Por defecto | Descripción |
 |---|---|---|
 | `TYPESAFE_API_KEY` | (vacía) | Clave de TypeSafe AI para Jev. Sin clave, Jev responde HOLD |
-| `JEV_ENGINE` | `hybrid` | `hybrid`, `jev`, `rules` o `claude` |
+| `JEV_ENGINE` | `hybrid` | `hybrid`, `jev`, `rules`, `claude` o `trend` (`jev trend` siempre usa `trend`) |
+| `JEV_SYMBOLS` | `BTC/USDT,ETH/USDT` | `jev trend`: pares, con una parte igual del capital cada uno |
+| `JEV_TREND_VOL_TARGET_PCT` | `25` | `trend`: volatilidad anual a la que se escala una posición completa |
+| `JEV_TREND_SHADOW` | `jev` | `trend`: pedirle a Jev un pronóstico diario sin voto (`none` lo apaga) |
+| `JEV_TREND_MAX_DAILY_LOSS_PCT` / `JEV_TREND_MAX_DRAWDOWN_PCT` | `10` / `30` | `trend`: kill switches. Cualquier límite de riesgo admite el prefijo `JEV_TREND_` |
 | `JEV_HYBRID_CONFIRMER` | `jev` | Modelo que confirma las entradas del híbrido: `jev` o `claude` |
 | `JEV_MODEL` | `jev-latest` | Modelo de Jev |
 | `JEV_TIMEOUT_S` | `3` | Timeout por llamada a Jev, en segundos |
@@ -388,9 +536,12 @@ Variables avanzadas, opcionales:
 | `jev backtest [--source synthetic\|csv\|exchange] [--csv RUTA] [--candles N] [--seed S] [--engine E] [--max-ai-calls N] [--warmup N] [--report RUTA] [--journal RUTA] [--yes]` | Backtest sin look-ahead. Imprime el resumen y escribe el informe HTML (`reports/backtest.html` por defecto) |
 | `jev decide [--synthetic] [--engine E]` | Una decisión de demostración: snapshot, decisión, latencia y costo. **No envía órdenes** |
 | `jev paper [--synthetic] [--fast] [--max-iterations N] [--journal RUTA] [--fresh]` | Paper trading en tiempo real: espera cada cierre de vela más 2 s. `--synthetic --fast` simula sin esperas |
+| `jev trend [--symbols PARES] [--capital N] [--testnet] [--max-iterations N] [--journal BASE]` | Tendencia diaria en varios pares con un solo proceso y un journal por par (`jev_trend_btcusdt.sqlite3`). Paper, o testnet con `--testnet`; nunca mainnet |
+| `jev health [--journal RUTA …] [--notify] [--wait MIN]` | ¿Las sesiones de `jev trend` están al día? Resultado contra comprar y mantener, y problemas. Sale con `1` si hay alguno |
+| `jev skill [--journal RUTA …] [--timeframe TF]` | ¿Los pronósticos de Jev aciertan? Compara los del journal con las velas siguientes |
 | `jev live [--max-iterations N] [--yes]` | Órdenes reales por ccxt (testnet por defecto). Requiere `JEV_MODE=live` |
 | `jev download --since YYYY-MM-DD [--until YYYY-MM-DD] --out RUTA.csv` | Descarga velas históricas públicas a CSV |
-| `jev evaluate --csv [PAR=]RUTA … [--folds N] [--timeframe TF] [--json RUTA]` | ¿La estrategia de reglas tiene ventaja después de costos? Walk-forward sobre velas históricas de uno o varios pares, con veredicto: `pierde`, `no concluyente` o `ventaja` |
+| `jev evaluate --csv [PAR=]RUTA … [--engine rules\|trend] [--folds N] [--since YYYY-MM-DD] [--timeframe TF] [--json RUTA]` | ¿La estrategia tiene ventaja después de costos? Velas históricas de uno o varios pares, con veredicto: `pierde`, `no concluyente` o `ventaja` |
 | `jev report [--journal RUTA] [--out RUTA.html] [--timeframe TF] [--symbol PAR]` | Informe HTML del forward test (paper o testnet) desde un journal, en **solo lectura**: se puede correr con el bot andando. Descuenta depósitos y retiros, y avisa si la muestra es chica, si hubo pausas o si el journal mezcla sesiones |
 | `jev doctor [--offline] [--engine E]` | Chequeo previo de solo lectura: modo, claves (sin mostrarlas), conexión a Jev listando modelos (no gasta tokens) y velas públicas del exchange. Sale con `1` si algo falla |
 | `jev status [--journal RUTA] [--limit N] [--reset-halt]` | Resumen del journal, estado guardado y últimas decisiones y eventos |
@@ -473,8 +624,26 @@ jev evaluate --timeframe 1h --csv BTC/USDT=data/btc_1h.csv --csv ETH/USDT=data/e
   - `pierde`: todo el intervalo está por debajo de cero;
   - `ventaja`: todo el intervalo está por encima de cero y la mayoría de los tramos ganó;
   - `no concluyente`: el intervalo incluye el cero, o hay menos de 30 operaciones.
-- Solo evalúa el motor `rules`. Es determinista y no tiene datos de entrenamiento, así que la historia es
-  una prueba justa. Jev y Claude pudieron haber visto ese período: su backtest estaría contaminado.
+- Solo evalúa motores deterministas. No tienen datos de entrenamiento, así que la historia es una prueba
+  justa. Jev y Claude pudieron haber visto ese período: su backtest estaría contaminado.
+
+Resultado con velas de 1h entre enero de 2020 y diciembre de 2026 (14 tramos por par): BTC −0,24 % por
+operación (1.655 operaciones, 1 tramo ganador de 14) y ETH −0,22 % (1.589 operaciones, 2 de 14). **Las reglas
+intradía pierden** y el motivo principal es el costo: 0,3 % por ida y vuelta.
+
+Con `--engine trend` se juzga la curva diaria completa en vez de la operación media, porque esa estrategia
+ajusta una misma posición durante meses:
+
+```bash
+jev download --symbol BTC/USDT --timeframe 1d --since 2017-08-01 --out data/btc_1d.csv
+jev download --symbol ETH/USDT --timeframe 1d --since 2017-08-01 --out data/eth_1d.csv
+jev evaluate --engine trend --csv BTC/USDT=data/btc_1d.csv --csv ETH/USDT=data/eth_1d.csv
+jev evaluate --engine trend --since 2025-01-01 --csv BTC/USDT=data/btc_1d.csv --csv ETH/USDT=data/eth_1d.csv
+```
+
+Muestra cada año contra comprar y mantener. El veredicto `ventaja` pide que el intervalo del Sharpe esté por
+encima de cero y que haya ganado en la mayoría de los años. Con todo el período da `ventaja`; con
+`--since 2025-01-01`, lo único que nadie había visto, `no concluyente`.
 
 Límites: si ajustás los parámetros de las reglas mirando estos mismos datos, el resultado deja de ser una
 prueba y pasa a ser un ajuste. Pares que se mueven juntos (BTC y ETH) no dan operaciones independientes, así
@@ -487,13 +656,13 @@ confirma en paper antes de arriesgar plata.
 .venv/bin/pytest -q
 ```
 
-La suite (~655 tests) corre **offline** en pocos segundos. Usa fakes para el exchange, el broker y los
+La suite (más de 800 tests) corre **offline** en pocos segundos. Usa fakes para el exchange, el broker y los
 clientes de TypeSafe (Jev) y Anthropic, y no hace ninguna llamada de red.
 
 ## Limitaciones (honestas)
 
-- **No hay garantía de ganancias.** La estrategia de reglas incluida es una base simple y perdió dinero en
-  el backtest sintético.
+- **No hay garantía de ganancias.** Las reglas intradía pierden con seis años de datos reales y la tendencia
+  diaria no ganó en 2025-2026.
 - **Comisiones y slippage** (~0,1 % + 0,05 % por lado por defecto) hacen inviables los movimientos chicos.
 - **Los backtests con modelos (Jev o Claude) sobre datos pasados están contaminados**: el modelo pudo haber visto ese
   período durante el entrenamiento, así que el resultado sobreestima el rendimiento real. La evaluación
@@ -508,9 +677,10 @@ clientes de TypeSafe (Jev) y Anthropic, y no hace ninguna llamada de red.
     el precio puede pasar el stop entre cierres;
   - el backtest, en cambio, ejecuta en el nivel del stop o en la apertura si hubo gap, y por eso es algo
     más optimista.
-- **Un solo símbolo, spot, solo largo**, sin pyramiding.
-- `paper`, `decide` y `download` leen datos públicos del exchange real. `live` usa el mismo exchange
-  (testnet o mainnet) para datos y órdenes.
+- **Spot y solo largo.** Varios pares solo con `jev trend`, cada uno con su parte del capital: BTC y ETH se
+  mueven juntos, así que no son una gran diversificación.
+- `trend`, `paper`, `decide` y `download` leen datos públicos del exchange real. `live` usa el mismo exchange
+  (testnet o mainnet) para datos y órdenes: en testnet, sus stops se disparan con precios que no existieron.
 - El presupuesto diario de IA se lleva en memoria y se reinicia al reiniciar el proceso.
 - Jev está en acceso anticipado: su precio, su latencia y sus respuestas pueden cambiar.
 - Los tests no ejercitan las APIs reales de TypeSafe, Anthropic ni los exchanges (todo es offline, con el
@@ -519,11 +689,10 @@ clientes de TypeSafe (Jev) y Anthropic, y no hace ninguna llamada de red.
 ## Roadmap
 
 - Órdenes stop/OCO en el exchange para el modo live, para que la protección no dependa del cierre de vela.
-- Evaluación *walk-forward* y validación de parámetros fuera de muestra.
-- Paper trading prolongado con Jev sobre datos posteriores a su entrenamiento, para medir sin
-  contaminación.
-- Varios símbolos y un límite de riesgo a nivel cartera.
-- Alertas (email o Telegram) cuando salta un kill switch o una orden queda en estado incierto.
+- Decidir en 2027 si `jev trend` se confirma o se descarta, con al menos un año de paper.
+- Repetir `jev skill` con velas diarias cuando haya 30 ventanas independientes (alrededor de un año).
+- Un límite de riesgo a nivel cartera.
+- Alertas fuera de la computadora (email o Telegram): `jev health --notify` solo avisa en la Mac.
 - Panel web de solo lectura sobre el journal.
 - Modelo de slippage basado en la profundidad del libro.
 

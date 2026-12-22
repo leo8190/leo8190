@@ -91,6 +91,7 @@ class MarketSnapshot(BaseModel):
     price: float  # close of the last closed candle
     indicators: IndicatorSet
     recent_closes: list[float] = Field(default_factory=list)  # oldest first, <= 20
+    closes: list[float] = Field(default_factory=list)  # every close of the window, oldest first
 
 
 class PortfolioView(BaseModel):
@@ -120,10 +121,13 @@ class Decision(BaseModel):
     # BUY: fraction of equity the engine would like to allocate (0..1).
     # SELL: fraction of the current position to close (0..1).
     size_pct: float = 0.0
+    # Engines that size the position themselves (trend): fraction of equity to hold after the
+    # order (0..1). The risk manager then moves the position to it instead of sizing by the stop.
+    target_weight: float | None = None
     stop_loss_pct: float | None = None  # BUY only: % below entry
     take_profit_pct: float | None = None  # BUY only: % above entry
     reasoning: str = ""
-    source: str = "unknown"  # "claude", "rules", "hybrid", "fallback"
+    source: str = "unknown"  # "claude", "jev", "rules", "hybrid", "trend", "fallback"
     model: str | None = None
     latency_ms: float | None = None
     input_tokens: int = 0

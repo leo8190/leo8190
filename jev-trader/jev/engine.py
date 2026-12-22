@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import logging
 import math
-import threading
+import queue
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -56,9 +56,16 @@ STATE_VERSION = 1
 ORDER_STATE_UNKNOWN = "order_state_unknown"  # halt reason: a human must check the exchange
 KILL_REASONS = (DAILY_LOSS, MAX_DRAWDOWN)
 MAX_CONSECUTIVE_ERRORS = 5
+# Wait before retrying a failed step (exchange or network down); the last value repeats. An
+# error must not cost the whole candle: on 1d that would be a day without managing the position.
+ERROR_BACKOFF_S = (10.0, 20.0, 40.0, 60.0, 120.0, 300.0)
+MAX_ERROR_RETRIES = 300  # ~a day at the longest wait; then the step is reported as skipped
 # The newest closed candle may be this late (beyond one timeframe) before new entries
 # are skipped: an exchange whose klines stall must not trigger trades on old prices.
 STALE_GRACE_MS = 120_000
+# Without a current price the last close stands in for it only while it is this recent: on 1d
+# candles it can be hours old, and sizing an order with it would be wrong.
+PRICE_FALLBACK_MS = 600_000
 SAVED_EQUITY_POINTS = 1  # the equity history lives in the journal's equity table
 
 _EVENT_LEVELS = {  # log level per journal event kind (default WARNING)
@@ -75,6 +82,39 @@ _EVENT_LEVELS = {  # log level per journal event kind (default WARNING)
 OK = "ok"
 NO_NEW_CANDLE = "no_new_candle"
 SKIPPED = "skipped"
+
+
+class StopFlag:
+    """``threading.Event`` that is safe to set from a signal handler.
+
+    ``Event.set`` takes a lock that is not reentrant: a second signal arriving while the
+    handler of the first one is inside it blocks the process forever. It happened with
+    launchd, which signals the whole process group while `op` forwards its own copy: the
+    stuck bot stayed alive next to its replacement. ``SimpleQueue.put`` is reentrant.
+    """
+
+    def __init__(self) -> None:
+        self._set = False
+        self._wake: queue.SimpleQueue[None] = queue.SimpleQueue()
+
+    def is_set(self) -> bool:
+        return self._set
+
+    def set(self) -> None:
+        self._set = True
+        self._wake.put(None)
+
+    def clear(self) -> None:
+        self._set = False
+        self._wake = queue.SimpleQueue()
+
+    def wait(self, timeout: float) -> bool:
+        if not self._set:
+            try:
+                self._wake.get(timeout=max(timeout, 0.0))
+            except queue.Empty:
+                pass
+        return self._set
 
 
 def wall_clock_ms() -> int:
@@ -196,7 +236,7 @@ class TradingEngine:
         self.state_key = state_key
         self.last_candle_ts: int | None = None
         self._order_in_flight: dict[str, Any] | None = None
-        self._stop = threading.Event()
+        self._stop = StopFlag()
 
     # ------------------------------------------------------------------ state
 
@@ -284,7 +324,9 @@ class TradingEngine:
         except MarketDataError as exc:
             self._event(now, "market_error", f"invalid candles: {exc}")
             return TickResult(SKIPPED, timestamp=last.timestamp, events=["market_error"])
-        price = self._market_price(snapshot)
+        price = self._market_price(snapshot, now)
+        if price is None:
+            return TickResult(SKIPPED, timestamp=last.timestamp, events=["market_error"])
         result = TickResult(OK, timestamp=snapshot.timestamp, price=price)
         age_ms = now - (last.timestamp + self.tf_ms)  # time since the newest closed candle closed
         stale = age_ms > self.tf_ms + STALE_GRACE_MS
@@ -345,17 +387,24 @@ class TradingEngine:
             return None
         return candles
 
-    def _market_price(self, snapshot: MarketSnapshot) -> float:
-        """Current price for orders and equity; falls back to the last close."""
+    def _market_price(self, snapshot: MarketSnapshot, now: int) -> float | None:
+        """Current price for orders and equity; falls back to the last close if it is recent."""
         fetch = getattr(self.market, "fetch_last_price", None)
         if not callable(fetch):
             return snapshot.price
         try:
             price = float(fetch(self.settings.symbol))
+            if math.isfinite(price) and price > 0:
+                return price
+            problem = f"invalid price {price}"
         except MarketDataError as exc:
-            logger.warning("last price unavailable (%s); using the last close", exc)
-            return snapshot.price
-        return price if math.isfinite(price) and price > 0 else snapshot.price
+            problem = str(exc)
+        age_ms = now - (snapshot.timestamp + self.tf_ms)
+        if age_ms > PRICE_FALLBACK_MS:
+            self._event(now, "market_error", f"no current price and the last close is {age_ms / 60_000:.0f} min old: {problem}")
+            return None
+        logger.warning("last price unavailable (%s); using the last close", problem)
+        return snapshot.price
 
     def _view(self, price: float) -> PortfolioView:
         return self.portfolio.view(self._balances(), price)
@@ -427,7 +476,7 @@ class TradingEngine:
     def _decide_and_trade(self, snapshot: MarketSnapshot, price: float, now: int, result: TickResult) -> None:
         view = self._view(price)
         decision = safe_decide(self.decision_engine, snapshot, view)
-        verdict = self.risk.evaluate(decision, view, snapshot, self.portfolio)
+        verdict = self.risk.evaluate(decision, view, snapshot, self.portfolio, price=price)
         self.journal.record_decision(snapshot, decision, verdict)
         result.decision, result.verdict = decision, verdict
         if verdict.approved and verdict.order is not None:
@@ -504,7 +553,7 @@ class TradingEngine:
     # ------------------------------------------------------------------ loop
 
     def stop(self) -> None:
-        """Ask ``run_forever`` to return after the current step (thread-safe)."""
+        """Ask ``run_forever`` to return after the current step (safe from threads and signal handlers)."""
         self._stop.set()
 
     @property
@@ -532,50 +581,38 @@ class TradingEngine:
         ``interval_s`` between steps (0 = as fast as possible, e.g. synthetic replay).
         Ctrl+C stops gracefully; the state is saved on exit.
         """
-        sleeper = sleep or (lambda seconds: self._stop.wait(max(seconds, 0.0)))
-        self._stop.clear()
-        steps = errors = 0
-        self._event(self.clock_ms(), "start", f"engine {getattr(self.decision_engine, 'name', '?')} "
-                    f"{self.settings.symbol} {self.settings.timeframe}")
-        try:
-            while not self._stop.is_set() and (max_iterations is None or steps < max_iterations):
-                if steps > 0:
-                    if wait_for_close:
-                        self._wait_for_close(grace_s, poll_s, sleeper, wall_ms)
-                    elif interval_s > 0:
-                        sleeper(interval_s)
-                    if self._stop.is_set():
-                        break
-                try:
-                    result = self._step_with_retries(wait_for_close, poll_s, max_candle_retries, sleeper)
-                    errors = 0
-                except Exception as exc:
-                    errors += 1
-                    logger.exception("unexpected error in trading step (%d in a row)", errors)
-                    self._event(self.clock_ms(), "error", f"{type(exc).__name__}: {exc}")
-                    if errors >= MAX_CONSECUTIVE_ERRORS:
-                        raise
-                    result = TickResult(SKIPPED, events=["error"])
-                steps += 1
-                if on_tick is not None:
-                    on_tick(result)
-        except KeyboardInterrupt:
-            logger.warning("interrupted by the user: saving state and stopping")
-            self._event(self.clock_ms(), "stop", "interrupted by the user (Ctrl+C)")
-        finally:
-            self.save_state()
-        return steps
+        return run_engines(
+            [self], max_iterations, wait_for_close=wait_for_close, interval_s=interval_s, grace_s=grace_s,
+            poll_s=poll_s, max_candle_retries=max_candle_retries, sleep=sleep, wall_ms=wall_ms,
+            on_tick=None if on_tick is None else lambda _, result: on_tick(result),
+        )
 
     def _step_with_retries(
-        self, wait_for_close: bool, poll_s: float, retries: int, sleeper: Callable[[float], None]
+        self, wait_for_close: bool, poll_s: float, retries: int, sleeper: Callable[[float], None],
+        wall_ms: Callable[[], int] = wall_clock_ms,
     ) -> TickResult:
+        """One step. Waits for a candle the exchange publishes late and retries failures
+        (market or broker unreachable) with a growing pause until they are over."""
         result = self.step()
-        attempts = 0
-        while wait_for_close and result.status == NO_NEW_CANDLE and attempts < retries and not self._stop.is_set():
-            attempts += 1
-            sleeper(poll_s)
-            result = self.step()
+        late = failures = 0
+        while wait_for_close and not self._stop.is_set():
+            if result.status == NO_NEW_CANDLE and late < retries and self._candle_due(wall_ms()):
+                late += 1
+                sleeper(poll_s)
+            elif result.status == SKIPPED and failures < MAX_ERROR_RETRIES:
+                sleeper(_backoff_s(failures))
+                failures += 1
+            else:
+                break
+            if not self._stop.is_set():
+                result = self.step()
         return result
+
+    def _candle_due(self, now: int) -> bool:
+        """Did a candle close after the last one processed? (After a restart usually not: there
+        is nothing to poll for until the next close.)"""
+        newest = floor_to_timeframe(now, self.settings.timeframe) - self.tf_ms
+        return self.last_candle_ts is None or newest > self.last_candle_ts
 
     def _wait_for_close(
         self, grace_s: float, poll_s: float, sleeper: Callable[[float], None], wall_ms: Callable[[], int]
@@ -587,3 +624,77 @@ class TradingEngine:
             if remaining <= 0:
                 return
             sleeper(min(remaining, max(poll_s, 0.1)))
+
+
+def _backoff_s(failures: int) -> float:
+    return ERROR_BACKOFF_S[min(failures, len(ERROR_BACKOFF_S) - 1)]
+
+
+def run_engines(
+    engines: Sequence[TradingEngine],
+    max_iterations: int | None = None,
+    *,
+    wait_for_close: bool = True,
+    interval_s: float = 0.0,
+    grace_s: float = 2.0,
+    poll_s: float = 5.0,
+    max_candle_retries: int = 12,
+    on_tick: Callable[[TradingEngine, TickResult], None] | None = None,
+    sleep: Callable[[float], None] | None = None,
+    wall_ms: Callable[[], int] = wall_clock_ms,
+) -> int:
+    """Drive one or more engines (one per symbol, same timeframe) with a single loop.
+
+    Every round gives each engine one step per closed candle. ``stop()`` on any of them
+    stops them all. An engine that raises is retried soon, without waiting for the next
+    close; after MAX_CONSECUTIVE_ERRORS in a row the error propagates. Returns the rounds run.
+    """
+    if not engines or len({e.tf_ms for e in engines}) != 1:
+        raise ValueError("run_engines needs at least one engine, all with the same timeframe")
+    lead = engines[0]
+    stop = lead._stop
+    stop.clear()
+    for engine in engines:
+        engine._stop = stop
+        engine._event(engine.clock_ms(), "start", f"engine {getattr(engine.decision_engine, 'name', '?')} "
+                      f"{engine.settings.symbol} {engine.settings.timeframe}")
+    sleeper = sleep or stop.wait
+    streak = dict.fromkeys(range(len(engines)), 0)  # consecutive unexpected errors per engine
+    failed: list[int] = []
+    rounds = 0
+    try:
+        while not stop.is_set() and (max_iterations is None or rounds < max_iterations):
+            if rounds > 0:
+                if wait_for_close and failed:
+                    sleeper(_backoff_s(max(streak[i] for i in failed) - 1))
+                elif wait_for_close:
+                    lead._wait_for_close(grace_s, poll_s, sleeper, wall_ms)
+                elif interval_s > 0:
+                    sleeper(interval_s)
+                if stop.is_set():
+                    break
+            rounds += 1
+            todo, failed = failed or list(streak), []
+            for i in todo:
+                engine = engines[i]
+                try:
+                    result = engine._step_with_retries(wait_for_close, poll_s, max_candle_retries, sleeper, wall_ms)
+                    streak[i] = 0
+                except Exception as exc:
+                    streak[i] += 1
+                    failed.append(i)
+                    logger.exception("unexpected error in trading step (%d in a row)", streak[i])
+                    engine._event(engine.clock_ms(), "error", f"{type(exc).__name__}: {exc}")
+                    if streak[i] >= MAX_CONSECUTIVE_ERRORS:
+                        raise
+                    result = TickResult(SKIPPED, events=["error"])
+                if on_tick is not None:
+                    on_tick(engine, result)
+    except KeyboardInterrupt:
+        logger.warning("interrupted by the user: saving state and stopping")
+        for engine in engines:
+            engine._event(engine.clock_ms(), "stop", "interrupted by the user (Ctrl+C)")
+    finally:
+        for engine in engines:
+            engine.save_state()
+    return rounds

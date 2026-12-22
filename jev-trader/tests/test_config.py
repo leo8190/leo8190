@@ -111,3 +111,56 @@ def test_invalid_hybrid_confirmer_is_rejected():
 
     with pytest.raises(ConfigError, match="JEV_HYBRID_CONFIRMER"):
         load_settings(env={"JEV_HYBRID_CONFIRMER": "gpt"})
+
+
+# ---------------------------------------------------------------------------- trend engine
+
+
+def test_trend_uses_its_own_timeframe_and_limits_not_the_intraday_ones():
+    env = {"JEV_ENGINE": "trend", "JEV_TIMEFRAME": "1h", "JEV_HISTORY_CANDLES": "200", "JEV_MAX_POSITION_PCT": "25",
+           "JEV_MAX_DRAWDOWN_PCT": "10", "JEV_COOLDOWN_CANDLES": "3", "JEV_TREND_MAX_DRAWDOWN_PCT": "20"}
+    s = load_settings(env=env)
+    assert (s.timeframe, s.history_candles) == ("1d", 999)
+    assert s.risk.max_position_pct == 100.0 and s.risk.cooldown_candles == 0
+    assert s.risk.max_drawdown_pct == 20.0  # only JEV_TREND_* changes a limit
+    other = load_settings(env=env | {"JEV_ENGINE": "rules"})
+    assert (other.timeframe, other.risk.max_position_pct, other.risk.max_drawdown_pct) == ("1h", 25.0, 10.0)
+
+
+def test_engine_argument_wins_over_the_environment():
+    assert load_settings(env={"JEV_ENGINE": "hybrid"}, engine="trend").timeframe == "1d"
+    assert load_settings(env={"JEV_ENGINE": "trend", "JEV_TIMEFRAME": "1h"}, engine="rules").timeframe == "1h"
+
+
+def test_trend_refuses_another_timeframe():
+    with pytest.raises(ConfigError, match="1d"):
+        load_settings(env={}, engine="trend").with_overrides(timeframe="1h")
+
+
+@pytest.mark.parametrize("value", ["BTC", "BTC/USDT,btc/usdt", "BTC/USDT,ETH/EUR", ",", "BTC/", "BTC/USDT/X"])
+def test_bad_pair_lists_are_rejected(value):
+    with pytest.raises(ConfigError, match="JEV_SYMBOLS"):
+        load_settings(env={"JEV_SYMBOLS": value})
+
+
+def test_pair_list_is_normalized():
+    assert load_settings(env={"JEV_SYMBOLS": " btc/usdt, ETH/USDT ,"}).symbol_list == ["BTC/USDT", "ETH/USDT"]
+    assert load_settings(env={}).symbol_list == ["BTC/USDT", "ETH/USDT"]
+
+
+@pytest.mark.parametrize("env", [{"JEV_TREND_SHADOW": "claude"}, {"JEV_TREND_VOL_TARGET_PCT": "0"},
+                                 {"JEV_TREND_VOL_TARGET_PCT": "150"}])
+def test_bad_trend_settings_are_rejected(env):
+    with pytest.raises(ConfigError):
+        load_settings(env=env)
+
+
+def test_trend_engine_is_built_with_jev_as_a_shadow_only(monkeypatch):
+    from jev.brain.factory import build_engine
+
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    client = object()
+    watched = build_engine(load_settings(env={"JEV_TREND_VOL_TARGET_PCT": "15"}, engine="trend"), client)
+    assert watched.name == "trend" and watched.shadow.name == "jev" and watched.params.vol_target_pct == 15
+    assert build_engine(load_settings(env={"JEV_TREND_SHADOW": "none"}, engine="trend"), client).shadow is None
+    assert build_engine(load_settings(env={}, engine="trend")).shadow is None  # no key: nobody to ask

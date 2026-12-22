@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from ..config import Settings
@@ -10,6 +11,7 @@ from .base import DecisionEngine
 from .claude_engine import ClaudeDecisionEngine
 from .hybrid import HybridDecisionEngine
 from .rules_engine import RulesDecisionEngine
+from .trend_engine import TrendDecisionEngine, TrendParams
 
 
 def _claude(settings: Settings, client: Any) -> ClaudeDecisionEngine:
@@ -42,7 +44,7 @@ def _jev(settings: Settings, client: Any) -> DecisionEngine:
 
 
 def build_engine(settings: Settings, client: Any = None) -> DecisionEngine:
-    """"hybrid" | "jev" | "rules" | "claude".
+    """"hybrid" | "jev" | "rules" | "claude" | "trend".
 
     ``client`` is an optional injected API client for the model the engine uses (TypeSafe
     for jev and hybrid-with-jev, Anthropic for claude and hybrid-with-claude).
@@ -56,4 +58,8 @@ def build_engine(settings: Settings, client: Any = None) -> DecisionEngine:
     if settings.engine == "hybrid":
         confirmer = _jev(settings, client) if settings.hybrid_confirmer == "jev" else _claude(settings, client)
         return HybridDecisionEngine(RulesDecisionEngine(), confirmer, settings.heartbeat_candles)
+    if settings.engine == "trend":
+        can_ask = client is not None or bool(os.environ.get("TYPESAFE_API_KEY", "").strip())
+        shadow = _jev(settings, client) if settings.trend_shadow == "jev" and can_ask else None
+        return TrendDecisionEngine(TrendParams(vol_target_pct=settings.trend_vol_target_pct), shadow)
     raise ConfigError(f"Unknown engine {settings.engine!r}")

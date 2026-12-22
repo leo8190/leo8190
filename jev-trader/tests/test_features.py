@@ -190,3 +190,12 @@ def test_compute_indicators_rejects_invalid_candles(case):
 def test_build_snapshot_rejects_bad_recent(recent):
     with pytest.raises(ValueError):
         ft.build_snapshot("BTC/USDT", "5m", make_candles(wavy(5)), recent=recent)
+
+
+def test_snapshot_keeps_every_close_of_the_window():
+    from jev.features import build_snapshot
+    from jev.market.synthetic import SyntheticMarket
+
+    candles = SyntheticMarket(seed=3, initial_history=0).generate(120)
+    snapshot = build_snapshot("BTC/USDT", "5m", candles)
+    assert snapshot.closes == [c.close for c in candles] and snapshot.recent_closes == snapshot.closes[-20:]

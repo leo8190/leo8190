@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import json
+import math
 
 import pytest
 
+from jev.backtest import run_backtest
+from jev.brain.trend_engine import TrendDecisionEngine
 from jev.cli import main
-from jev.config import RiskConfig, Settings
-from jev.evaluate import (EDGE, INCONCLUSIVE, LOSES, MIN_TRADES, _verdict, bootstrap_mean_ci, evaluate,
-                          render_evaluation, split_folds)
+from jev.config import RiskConfig, Settings, load_settings
+from jev.evaluate import (EDGE, INCONCLUSIVE, LOSES, MIN_TRADES, TREND_PUBLISHED_TS, TREND_WARMUP, YearResult,
+                          _trend_verdict, _verdict, bootstrap_mean_ci, evaluate, evaluate_trend, render_evaluation,
+                          render_trend_evaluation, sharpe_interval, split_folds)
 from jev.market.csv_source import save_candles
 from jev.market.synthetic import SyntheticMarket
+from jev.metrics import sharpe_ratio
 from jev.models import Action, Candle, Decision
 
 T0 = 1_767_225_600_000
@@ -198,3 +203,102 @@ def test_cli_usage_errors(tmp_path, capsys):
     err = capsys.readouterr().err
     assert "--csv" in err and "no existe el archivo" in err and "hacen falta al menos" in err
     assert "timeframe '5m'" in err and "pasá el --timeframe" in err
+
+
+# ---------------------------------------------------------------------------- trend engine
+
+
+DAY = 86_400_000
+
+
+def daily(n: int, drift: float, noise: float, seed: int = 1) -> list[Candle]:
+    import random
+
+    rng, out, price = random.Random(seed), [], 100.0
+    for i in range(n):
+        close = price * math.exp(rng.gauss(drift, noise))
+        out.append(Candle(timestamp=DAILY_T0 + i * DAY, open=price, close=close, high=max(price, close),
+                          low=min(price, close), volume=1.0))
+        price = close
+    return out
+
+
+DAILY_T0 = 1_546_300_800_000  # 2019-01-01
+
+
+def trend_settings():
+    return load_settings(env={}, engine="trend")
+
+
+def test_trend_evaluation_matches_one_backtest_per_pair_with_equal_shares():
+    data = [("BTC/USDT", daily(760, 0.003, 0.02, 1)), ("ETH/USDT", daily(760, -0.001, 0.02, 2))]
+    result = evaluate_trend(data, trend_settings(), parallel=False)
+    finals = []
+    for symbol, candles in data:
+        run = run_backtest(candles, trend_settings().with_overrides(symbol=symbol), TrendDecisionEngine(),
+                           warmup=TREND_WARMUP)
+        finals.append(run.equity_curve[-1][1] / run.equity_curve[0][1])
+    assert result.total_return_pct == pytest.approx((sum(finals) / 2 - 1) * 100, rel=1e-6)
+    assert result.start_ts == candles[TREND_WARMUP - 1].timestamp + DAY  # the close of the first full window
+    assert [y.year for y in result.years] == [2019, 2020, 2021][-len(result.years):]
+    total = math.prod(1 + y.return_pct / 100 for y in result.years)
+    assert total == pytest.approx(1 + result.total_return_pct / 100)  # the years chain into the total
+    held = [c[-1].close / c[TREND_WARMUP - 1].close for _, c in data]
+    assert result.hold_return_pct == pytest.approx((sum(held) / 2 - 1) * 100)
+    assert 0 < result.exposure_pct < 100 and result.orders > 0
+    assert "Veredicto" in render_trend_evaluation(result)
+    json.dumps(result.to_dict())
+
+
+def test_trend_evaluation_since_only_moves_the_start():
+    data = [("BTC/USDT", daily(700, 0.002, 0.02))]
+    since = DAILY_T0 + 500 * DAY
+    result = evaluate_trend(data, trend_settings(), since_ms=since, parallel=False)
+    assert result.start_ts == since + DAY  # first decision at the close of that day
+
+
+@pytest.mark.parametrize("candles, since", [(TREND_WARMUP - 1, None), (TREND_WARMUP + 1, DAILY_T0 + 5000 * DAY)])
+def test_trend_evaluation_needs_enough_history(candles, since):
+    with pytest.raises(ValueError):
+        evaluate_trend([("BTC/USDT", daily(candles, 0.0, 0.02))], trend_settings(), since_ms=since, parallel=False)
+
+
+def test_sharpe_interval_covers_the_estimate_and_needs_a_sample():
+    candles = daily(900, 0.002, 0.02)
+    returns = [b.close / a.close - 1 for a, b in zip(candles, candles[1:])]
+    low, high = sharpe_interval(returns, 365)
+    assert low < sharpe_ratio(returns, 365) < high
+    assert sharpe_interval(returns[:99], 365) is None
+
+
+def years(*returns: float) -> list[YearResult]:
+    return [YearResult(2020 + i, r, 5.0, 0.0, 5.0) for i, r in enumerate(returns)]
+
+
+@pytest.mark.parametrize("days, ci, by_year, verdict", [
+    (200, (1.0, 2.0), years(10), INCONCLUSIVE),  # under a year
+    (900, None, years(10, 10), INCONCLUSIVE),
+    (900, (0.2, 1.5), years(10, 5, -2), EDGE),
+    (900, (0.2, 1.5), years(90, -5, -2), INCONCLUSIVE),  # one lucky year is not an edge
+    (900, (-0.3, 1.5), years(10, 5, 3), INCONCLUSIVE),
+    (900, (-2.0, -0.1), years(-10, -5, 3), LOSES),
+])
+def test_trend_verdicts(days, ci, by_year, verdict):
+    assert _trend_verdict(days, ci, by_year)[0] == verdict
+
+
+def test_an_edge_on_years_the_authors_had_seen_says_so():
+    seen = _trend_verdict(900, (0.2, 1.5), years(10, 5), TREND_PUBLISHED_TS - 1)[1]
+    unseen = _trend_verdict(900, (0.2, 1.5), years(10, 5), TREND_PUBLISHED_TS)[1]
+    assert "--since 2025-01-01" in seen and "--since" not in unseen
+
+
+def test_cli_evaluates_the_trend_engine_on_several_csv(tmp_path, capsys):
+    for name, seed in (("btc", 1), ("eth", 2)):
+        save_candles(tmp_path / f"{name}.csv", daily(500, 0.002, 0.02, seed))
+    csv = ["--csv", f"BTC/USDT={tmp_path / 'btc.csv'}", "--csv", f"ETH/USDT={tmp_path / 'eth.csv'}"]
+    assert main(["evaluate", "--engine", "trend", *csv, "--json", str(tmp_path / "r.json")]) == 0
+    assert "Comprar y mantener" in capsys.readouterr().out
+    assert json.loads((tmp_path / "r.json").read_text())["symbols"] == ["BTC/USDT", "ETH/USDT"]
+    assert main(["evaluate", *csv, "--since", "2020-01-01"]) == 2  # only for the trend engine
+    assert main(["evaluate", "--engine", "trend", "--synthetic"]) == 2

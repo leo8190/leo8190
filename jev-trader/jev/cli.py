@@ -1,7 +1,6 @@
 """Command-line interface: ``jev <command>``.
 
-Commands: backtest, decide, paper, live, download, status. Settings come from the
-environment / ``.env`` (``jev.config.load_settings``); flags override them.
+Settings come from the environment / ``.env`` (``jev.config.load_settings``); flags override them.
 Exit codes: 0 ok, 1 runtime error, 2 configuration or usage error.
 Secrets are never printed. Heavy imports (ccxt, anthropic) happen per command.
 """
@@ -153,9 +152,9 @@ def _has_anthropic_credentials() -> bool:
 def _load_settings(args: argparse.Namespace) -> Settings:
     from .market.timeframes import is_valid_timeframe
 
-    settings = load_settings(dotenv_path=args.env_file)
+    settings = load_settings(dotenv_path=args.env_file, engine=getattr(args, "engine", None))
     overrides: dict[str, Any] = {}
-    for attr in ("engine", "symbol", "timeframe"):
+    for attr in ("symbol", "symbols", "timeframe"):
         value = getattr(args, attr, None)
         if value:
             overrides[attr] = value
@@ -222,6 +221,16 @@ def _parse_day(value: str) -> int:
         return parse_timestamp(value)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(f"fecha inválida {value!r} (usá YYYY-MM-DD): {exc}") from None
+
+
+def _positive_amount(value: str) -> float:
+    try:
+        number = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"se esperaba un monto, no {value!r}") from None
+    if not 0 < number < float("inf"):
+        raise argparse.ArgumentTypeError(f"debe ser mayor que cero, no {value}")
+    return number
 
 
 def _positive_int(value: str) -> int:
@@ -347,6 +356,8 @@ def cmd_backtest(args: argparse.Namespace, settings: Settings) -> int:
     from .metrics import render_text_summary
     from .report import render_html_report, write_report
 
+    if settings.engine == "trend":  # forecasts about the past prove nothing and cost money
+        settings = settings.with_overrides(trend_shadow="none")
     candles, source, historical = _backtest_candles(args, settings)
     if len(candles) < args.warmup + 1:
         raise UsageError(f"hacen falta al menos {args.warmup + 1} velas (warm-up {args.warmup}), hay {len(candles)}")
@@ -480,14 +491,14 @@ def cmd_decide(args: argparse.Namespace, settings: Settings) -> int:
 # ---------------------------------------------------------------------------- paper / live
 
 
-def _tick_printer(settings: Settings, totals: dict[str, float]) -> Any:
+def _tick_printer(settings: Settings, totals: dict[str, float], label: str = "") -> Any:
     def on_tick(result: Any) -> None:
         totals["steps"] += 1
         decision = result.decision
         if decision is not None:
             totals["llm_cost"] += decision.cost_usd
         if result.status != "ok":
-            print(f"[{_iso(result.timestamp)}] {result.status} {', '.join(result.events)}".rstrip())
+            print(f"[{_iso(result.timestamp)}] {label}{result.status} {', '.join(result.events)}".rstrip())
             return
         if decision is not None:
             verdict = "aprobada" if result.verdict and result.verdict.approved else "rechazada"
@@ -497,7 +508,7 @@ def _tick_printer(settings: Settings, totals: dict[str, float]) -> Any:
         else:
             what = "sin decisión"
         halted = f" · HALT {result.halted}" if result.halted else ""
-        print(f"[{_iso(result.timestamp)}] precio {_fmt_price(result.price)} · {what} · "
+        print(f"[{_iso(result.timestamp)}] {label}precio {_fmt_price(result.price)} · {what} · "
               f"equity {_fmt(result.equity)} {settings.quote_currency}{halted}")
         for fill in result.fills:
             print(f"    -> {fill.side.value.upper()} {fill.quantity:.8g} @ {_fmt_price(fill.price)} "
@@ -527,6 +538,10 @@ def _graceful_sigint(engine: Any) -> Any:
 
 def _run_engine(engine: Any, **kwargs: Any) -> None:
     """``engine.run_forever`` with SIGTERM and Ctrl+C mapped to a graceful stop (restored afterwards)."""
+    _with_graceful_stop(engine, lambda: engine.run_forever(**kwargs))
+
+
+def _with_graceful_stop(engine: Any, run: Any) -> None:
     previous: dict[int, Any] = {}
     for sig, handler in ((signal.SIGTERM, lambda *_: engine.stop()), (signal.SIGINT, _graceful_sigint(engine))):
         try:
@@ -534,7 +549,7 @@ def _run_engine(engine: Any, **kwargs: Any) -> None:
         except (ValueError, OSError):  # not in the main thread / unsupported platform
             pass
     try:
-        engine.run_forever(**kwargs)
+        run()
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
@@ -560,6 +575,7 @@ def cmd_paper(args: argparse.Namespace, settings: Settings) -> int:
     from .engine import TradingEngine
     from .execution.paper import PaperBroker
     from .journal import Journal
+    from .lock import lock_journal
 
     if args.synthetic:
         from .market.synthetic import SyntheticMarket
@@ -573,6 +589,7 @@ def cmd_paper(args: argparse.Namespace, settings: Settings) -> int:
         label = settings.exchange
     _warn_missing_llm_key(settings)
     broker = PaperBroker(settings.symbol, settings.paper_start_cash, settings.fee_pct, settings.slippage_pct)
+    lock = lock_journal(settings.journal_path)
     journal = Journal(settings.journal_path)
     try:
         engine = TradingEngine(
@@ -601,6 +618,7 @@ def cmd_paper(args: argparse.Namespace, settings: Settings) -> int:
         _print_session_end(engine, totals)
     finally:
         journal.close()
+        lock.close()
     return EXIT_OK
 
 
@@ -623,10 +641,13 @@ def cmd_live(args: argparse.Namespace, settings: Settings) -> int:
             file=sys.stderr,
         )
         return EXIT_CONFIG
+    if settings.engine == "trend":
+        raise UsageError("el motor trend no opera con `jev live`: usá `jev trend --testnet`")
     from .brain.factory import build_engine
     from .engine import TradingEngine
     from .execution.ccxt_broker import CcxtBroker
     from .journal import Journal
+    from .lock import lock_journal
     from .market.ccxt_source import CcxtMarket
     from .portfolio import Portfolio
 
@@ -659,6 +680,7 @@ def cmd_live(args: argparse.Namespace, settings: Settings) -> int:
         dust_notional=settings.risk.min_order_notional,
     )
     net_label = "testnet" if settings.use_testnet else "mainnet"
+    lock = lock_journal(settings.journal_path)
     journal = Journal(settings.journal_path)
     try:
         session = f"live:{net_label}:{settings.exchange}:{settings.symbol}:"
@@ -684,7 +706,109 @@ def cmd_live(args: argparse.Namespace, settings: Settings) -> int:
         _print_session_end(engine, totals)
     finally:
         journal.close()
+        lock.close()
     return EXIT_OK
+
+
+def trend_journal(base: str, symbol: str) -> str:
+    """One journal per pair, next to ``base``: jev_trend.sqlite3 -> jev_trend_btcusdt.sqlite3."""
+    path = Path(base)
+    return str(path.with_name(f"{path.stem}_{symbol.replace('/', '').lower()}{path.suffix or '.sqlite3'}"))
+
+
+def cmd_trend(args: argparse.Namespace, settings: Settings) -> int:
+    """Daily trend strategy on several pairs with one loop. Paper, or test orders on the exchange
+    testnet: there is deliberately no path to mainnet here."""
+    from .brain.factory import build_engine
+    from .engine import TradingEngine, run_engines
+    from .execution.ccxt_broker import CcxtBroker
+    from .execution.paper import PaperBroker
+    from .journal import Journal
+    from .lock import lock_journal
+    from .portfolio import Portfolio
+
+    testnet = args.testnet
+    capital = args.capital or (settings.live_max_capital if testnet else settings.paper_start_cash)
+    if testnet:
+        if not settings.api_key or not settings.api_secret:
+            raise ConfigError("--testnet necesita JEV_API_KEY y JEV_API_SECRET de la testnet")
+        if capital <= 0:
+            raise ConfigError("--testnet necesita --capital o JEV_LIVE_MAX_CAPITAL (fondos de prueba a repartir "
+                              "entre los pares)")
+        settings = settings.with_overrides(trend_shadow="none")  # the paper session already journals the forecasts
+    pairs = settings.symbol_list
+    share = capital / len(pairs)
+    base = args.journal or ("jev_trend_testnet.sqlite3" if testnet else "jev_trend.sqlite3")
+    if settings.trend_shadow == "jev" and not os.environ.get("TYPESAFE_API_KEY"):
+        print("Aviso: sin TYPESAFE_API_KEY no se registran los pronósticos de Jev (no afecta las operaciones).",
+              file=sys.stderr)
+    # Decisions always read the real market. The testnet's candles have wicks that never happened
+    # (10 of its 11 stops in Oct-Dec 2026 were false); it is only the place where orders are sent.
+    market = _public_market(settings)
+    session = f"live:testnet:{settings.exchange}" if testnet else f"paper:{settings.exchange}"
+    _warn_dropped_pairs(base, pairs, session)
+    engines: list[Any] = []
+    files: list[Any] = []  # journals and their locks
+    try:
+        for pair in pairs:
+            own = settings.with_overrides(symbol=pair)
+            path = trend_journal(base, pair)
+            files.append(lock_journal(path))
+            journal = Journal(path)
+            files.append(journal)
+            if testnet:
+                broker: Any = CcxtBroker(pair, exchange_id=own.exchange, api_key=own.api_key,
+                                         api_secret=own.api_secret, use_testnet=True, fee_pct_estimate=own.fee_pct)
+            else:
+                broker = PaperBroker(pair, share, own.fee_pct, own.slippage_pct)
+            portfolio = Portfolio(pair, own.quote_currency, own.base_currency,
+                                  dust_notional=own.risk.min_order_notional if testnet else 0.0)
+            engine = TradingEngine(
+                own, market, broker, build_engine(own), journal, portfolio=portfolio,
+                state_key=f"{session}:{pair}:{own.timeframe}", max_capital=share if testnet else 0.0,
+            )
+            engine.restore_state()
+            engines.append(engine)
+        r = settings.risk
+        print(f"Jev Trader · TENDENCIA DIARIA · {', '.join(pairs)} · "
+              f"{'órdenes de prueba en la TESTNET de ' + settings.exchange if testnet else 'PAPER (dinero simulado)'} · "
+              f"{_fmt(share)} {settings.quote_currency} por par · volatilidad objetivo "
+              f"{_fmt(settings.trend_vol_target_pct, 0)} % · kill switch {_fmt(r.max_daily_loss_pct, 0)} % diario / "
+              f"{_fmt(r.max_drawdown_pct, 0)} % desde el máximo", flush=True)
+        totals = {e.settings.symbol: {"steps": 0.0, "llm_cost": 0.0} for e in engines}
+        printers = {e.settings.symbol: _tick_printer(e.settings, totals[e.settings.symbol], f"{e.settings.symbol} ")
+                    for e in engines}
+
+        def on_tick(engine: Any, result: Any) -> None:
+            printers[engine.settings.symbol](result)
+            if result.decision is not None:
+                print(f"    {result.decision.reasoning}")
+            sys.stdout.flush()  # the log must be readable while the bot waits for the next day
+
+        # A candle published late may take an hour to appear before the day is given up.
+        _with_graceful_stop(engines[0], lambda: run_engines(
+            engines, args.max_iterations, on_tick=on_tick, grace_s=5.0, poll_s=30.0, max_candle_retries=120))
+        for engine in engines:
+            _print_session_end(engine, totals[engine.settings.symbol])
+    finally:
+        for file in reversed(files):
+            file.close()
+    return EXIT_OK
+
+
+def _warn_dropped_pairs(base: str, pairs: Sequence[str], session: str) -> None:
+    """A pair taken out of JEV_SYMBOLS while it holds a position is no longer managed: say so."""
+    from .journal import Journal
+
+    current = {trend_journal(base, pair) for pair in pairs}
+    root = Path(base)
+    for path in sorted(str(p) for p in root.parent.glob(f"{root.stem}_*{root.suffix or '.sqlite3'}")):
+        if path in current:
+            continue
+        with Journal(path, read_only=True) as journal:
+            for key in _open_positions_elsewhere(journal, f"engine:{session}:", ""):
+                print(f"Aviso: hay una posición abierta que esta sesión NO gestiona ({key}, en {path}): "
+                      "volvé a poner ese par en JEV_SYMBOLS para cerrarla.", file=sys.stderr)
 
 
 def _open_positions_elsewhere(journal: Any, prefix: str, current_key: str) -> list[str]:
@@ -856,12 +980,31 @@ def _evaluation_datasets(args: argparse.Namespace, settings: Settings) -> tuple[
     return datasets, True
 
 
-def cmd_evaluate(args: argparse.Namespace, settings: Settings) -> int:
+def _save_json(path: str | None, result: Any) -> None:
     import json
 
-    from .evaluate import evaluate, render_evaluation
+    if path:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text(json.dumps(result.to_dict(), indent=2), encoding="utf-8")
+        print(f"\nResultado en JSON: {Path(path).resolve()}")
+
+
+def cmd_evaluate(args: argparse.Namespace, settings: Settings) -> int:
+    from .evaluate import evaluate, evaluate_trend, render_evaluation, render_trend_evaluation
 
     datasets, historical = _evaluation_datasets(args, settings)
+    if settings.engine == "trend":
+        if not historical:
+            raise UsageError("la evaluación de trend usa datos reales: pasá --csv con velas de 1d (`jev download`)")
+        try:
+            result = evaluate_trend(datasets, settings, since_ms=args.since)
+        except ValueError as exc:
+            raise UsageError(str(exc)) from None
+        print(render_trend_evaluation(result))
+        _save_json(args.json, result)
+        return EXIT_OK
+    if args.since is not None:
+        raise UsageError("--since solo se usa con --engine trend")
     total = sum(len(candles) for _, candles in datasets)
     print(f"Evaluación walk-forward · motor rules · {settings.timeframe} · {len(datasets)} par(es) · "
           f"{total} velas · {args.folds} tramos por par · comisión {_fmt(settings.fee_pct, 3)} % + slippage "
@@ -874,11 +1017,64 @@ def cmd_evaluate(args: argparse.Namespace, settings: Settings) -> int:
     if not historical:
         print("\nAviso: datos sintéticos, sin ventaja explotable por construcción. Sirven para probar el "
               "comando, no la estrategia.")
-    if args.json:
-        Path(args.json).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.json).write_text(json.dumps(result.to_dict(), indent=2), encoding="utf-8")
-        print(f"\nResultado en JSON: {Path(args.json).resolve()}")
+    _save_json(args.json, result)
     return EXIT_OK
+
+
+def cmd_skill(args: argparse.Namespace, settings: Settings) -> int:
+    from .journal import Journal
+    from .market.timeframes import timeframe_to_ms
+    from .skill import HORIZON_CANDLES, evaluate_skill, read_forecasts, render_skill, score
+
+    rows: list[Any] = []
+    timeframes = set()
+    for path in args.journal or [settings.journal_path]:
+        if not Path(path).is_file():
+            raise UsageError(f"no existe el journal {path}")
+        with Journal(path, read_only=True) as journal:
+            symbol = (journal.symbols() or [settings.symbol])[0]
+            forecasts = read_forecasts(journal, symbol)
+            timeframe = args.timeframe or _journal_timeframe(journal) or settings.timeframe
+        timeframes.add(timeframe)
+        if not forecasts:
+            continue
+        tf_ms = timeframe_to_ms(timeframe)
+        candles = _public_market(settings).download_history(
+            symbol, timeframe, forecasts[0].ts, forecasts[-1].ts + (HORIZON_CANDLES + 1) * tf_ms)
+        rows += score(forecasts, candles, tf_ms)
+    if len(timeframes) > 1:
+        raise UsageError(f"los journals tienen distintos timeframes ({', '.join(sorted(timeframes))}): medilos por separado")
+    rows.sort(key=lambda r: r.forecast.ts)
+    timeframe = timeframes.pop()
+    print(f"¿Jev acierta? · velas de {timeframe} · ventana de {HORIZON_CANDLES} velas · pronósticos hechos en vivo")
+    print(render_skill(evaluate_skill(rows, timeframe_to_ms(timeframe))))
+    return EXIT_OK
+
+
+def _journal_timeframe(journal: Any) -> str | None:
+    from .forward_report import journal_timeframes
+
+    found = journal_timeframes(journal)
+    return found[0] if len(found) == 1 else None
+
+
+def cmd_health(args: argparse.Namespace, settings: Settings) -> int:
+    from .health import check_sessions, notify, render_health
+
+    paths = args.journal or sorted(str(p) for p in Path(".").glob("jev_trend_*.sqlite3"))
+    missing = [p for p in paths if not Path(p).is_file()]
+    if missing or not paths:
+        message = f"no existe el journal {', '.join(missing)}" if missing else "no hay sesiones de `jev trend` acá"
+        print(f"PROBLEMA {message}")
+        if args.notify:
+            notify(message)
+        return EXIT_RUNTIME
+    sessions = check_sessions(paths, wait_s=60.0 * (args.wait or 0))
+    print(render_health(sessions))
+    problems = [f"{s.mode} {s.symbol}: {p}" for s in sessions for p in s.problems]
+    if problems and args.notify:
+        notify("; ".join(problems)[:200])
+    return EXIT_RUNTIME if problems else EXIT_OK
 
 
 def cmd_doctor(args: argparse.Namespace, settings: Settings) -> int:
@@ -906,8 +1102,9 @@ def _common(parser: argparse.ArgumentParser, *, market: bool = True, engine: boo
         parser.add_argument("--symbol", help="par BASE/QUOTE (por defecto JEV_SYMBOL)")
         parser.add_argument("--timeframe", help="p. ej. 1m, 5m, 1h (por defecto JEV_TIMEFRAME)")
     if engine:
-        parser.add_argument("--engine", choices=("hybrid", "jev", "rules", "claude"),
-                            help="motor (por defecto JEV_ENGINE: hybrid = reglas + confirmación de Jev)")
+        parser.add_argument("--engine", choices=("hybrid", "jev", "rules", "claude", "trend"),
+                            help="motor (por defecto JEV_ENGINE: hybrid = reglas + confirmación de Jev; "
+                                 "trend solo usa velas de 1d)")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -952,6 +1149,30 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--fresh", action="store_true", help="no reanudar el estado guardado")
     p.set_defaults(handler=cmd_paper)
 
+    p = sub.add_parser("trend", help="estrategia de tendencia diaria sobre varios pares (paper, o testnet con --testnet)")
+    _common(p, market=False, engine=False)
+    p.add_argument("--symbols", help="pares separados por coma (por defecto JEV_SYMBOLS: BTC/USDT,ETH/USDT)")
+    p.add_argument("--testnet", action="store_true", help="enviar órdenes de prueba a la testnet del exchange")
+    p.add_argument("--capital", type=_positive_amount, help="monto simulado a repartir entre los pares (por defecto "
+                                                            "JEV_PAPER_START_CASH; con --testnet, JEV_LIVE_MAX_CAPITAL)")
+    p.add_argument("--max-iterations", type=_positive_int, help="detenerse tras N velas diarias")
+    p.add_argument("--journal", help="base de los journals, uno por par (por defecto jev_trend.sqlite3)")
+    p.set_defaults(handler=cmd_trend, engine="trend", journal_overrides_settings=False)
+
+    p = sub.add_parser("health", help="¿las sesiones de `jev trend` están al día? Resumen y resultado (sale con 1 si no)")
+    _common(p, market=False, engine=False)
+    p.add_argument("--journal", action="append", help="journal a revisar; repetible (por defecto ./jev_trend_*.sqlite3)")
+    p.add_argument("--notify", action="store_true", help="notificación de macOS si hay un problema")
+    p.add_argument("--wait", type=_positive_int, metavar="MIN",
+                   help="si una sesión está atrasada, darle hasta MIN minutos para ponerse al día antes de avisar")
+    p.set_defaults(handler=cmd_health, journal_overrides_settings=False)
+
+    p = sub.add_parser("skill", help="¿los pronósticos de Jev aciertan? Compara los del journal con lo que pasó después")
+    _common(p, market=False, engine=False)
+    p.add_argument("--journal", action="append", help="journal a medir; repetible (por defecto JEV_JOURNAL_PATH)")
+    p.add_argument("--timeframe", help="timeframe de las decisiones (por defecto: el del journal)")
+    p.set_defaults(handler=cmd_skill, journal_overrides_settings=False)
+
     p = sub.add_parser("live", help="órdenes reales vía ccxt (testnet por defecto)")
     _common(p, market=False)
     p.add_argument("--max-iterations", type=_positive_int, help="detenerse tras N velas")
@@ -975,9 +1196,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="quitar un kill switch activo del estado guardado (detené el bot antes)")
     p.set_defaults(handler=cmd_status)
 
-    p = sub.add_parser("evaluate", help="¿la estrategia de reglas tiene ventaja después de costos? "
-                                        "Walk-forward sobre velas históricas")
+    p = sub.add_parser("evaluate", help="¿la estrategia tiene ventaja después de costos? Prueba sobre velas históricas")
     _common(p, engine=False)
+    p.add_argument("--engine", choices=("rules", "trend"), default="rules",
+                   help="rules: operación media por tramos; trend: curva diaria contra comprar y mantener")
+    p.add_argument("--since", type=_parse_day, help="con --engine trend: evaluar desde YYYY-MM-DD (lo anterior es historia)")
     p.add_argument("--csv", action="append", metavar="[PAR=]RUTA",
                    help="CSV de velas (de `jev download`); repetible, p. ej. --csv BTC/USDT=btc.csv --csv ETH/USDT=eth.csv")
     p.add_argument("--synthetic", action="store_true", help="demo offline con datos sintéticos")

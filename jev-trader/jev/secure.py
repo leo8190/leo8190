@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 
@@ -30,8 +31,12 @@ class SetupError(Exception):
     """A safe, deliberately nonsensitive configuration error."""
 
 
+COMMANDS = ("doctor", "paper", "live", "trend", "trend-testnet")
+TESTNET_COMMANDS = ("live", "trend-testnet")  # the only ones that get exchange keys
+
+
 def reference_file(command: str) -> Path:
-    return ROOT / (".env.testnet.1password" if command == "live" else ".env.1password")
+    return ROOT / (".env.testnet.1password" if command in TESTNET_COMMANDS else ".env.1password")
 
 
 def validate_references(path: Path, command: str) -> None:
@@ -41,7 +46,7 @@ def validate_references(path: Path, command: str) -> None:
     if values.get("JEV_EXCHANGE", "binance") != "binance":
         raise SetupError("Este lanzador sólo admite Binance testnet y sus datos públicos.")
     needed = {"TYPESAFE_API_KEY"}
-    if command == "live":
+    if command in TESTNET_COMMANDS:
         needed.update({"JEV_API_KEY", "JEV_API_SECRET"})
     for name, value in values.items():
         if name in CONTROLLED or name.startswith("OP_"):
@@ -94,15 +99,24 @@ def service_environment(op: str, command: str) -> dict[str, str]:
         raise SetupError("No se pudo verificar la cuenta y la bóveda de 1Password.") from None
     if not matches:
         raise SetupError("Se requiere la cuenta Codex lectura con acceso únicamente a la bóveda Codex.")
-    env.update(JEV_MODE="live" if command == "live" else "paper", JEV_USE_TESTNET="true",
-               JEV_LIVE_CONFIRM="", JEV_ENGINE="hybrid", JEV_HYBRID_CONFIRMER="jev")
+    env.update(JEV_MODE="live" if command in TESTNET_COMMANDS else "paper", JEV_USE_TESTNET="true",
+               JEV_LIVE_CONFIRM="", JEV_ENGINE="trend" if command.startswith("trend") else "hybrid",
+               JEV_HYBRID_CONFIRMER="jev")
     return env
 
 
 def run_command(op: str, path: Path, command: str, *, iterations: int | None,
-                timeframe: str | None) -> list[str]:
+                timeframe: str | None, capital: float | None = None) -> list[str]:
     args = [op, "run", f"--env-file={path}", "--", "/usr/bin/env", "-u", "OP_SERVICE_ACCOUNT_TOKEN",
-            sys.executable, "-m", "jev", command, "--env-file", str(path)]
+            sys.executable, "-m", "jev", command.removesuffix("-testnet"), "--env-file", str(path)]
+    if command.startswith("trend"):
+        if command == "trend-testnet":
+            args.append("--testnet")
+        if capital is not None:
+            args.extend(["--capital", f"{capital:g}"])
+        if iterations is not None:
+            args.extend(["--max-iterations", str(iterations)])
+        return args
     if timeframe:
         args.extend(["--timeframe", timeframe])
     if command == "live":
@@ -113,16 +127,45 @@ def run_command(op: str, path: Path, command: str, *, iterations: int | None,
     return args
 
 
+def supervise(args: list[str], env: dict[str, str]) -> int:
+    """Run the bot until it ends and pass on the request to stop.
+
+    launchd only signals this process: if it ended first, the bot could stay alive and keep
+    trading next to its replacement.
+    """
+    process: subprocess.Popen[bytes] | None = None
+
+    def forward(signum: int, _frame: object) -> None:
+        if process is None:
+            raise SystemExit(128 + signum)
+        process.send_signal(signum)
+
+    previous = {s: signal.signal(s, forward) for s in (signal.SIGTERM, signal.SIGHUP)}
+    # Ctrl+C already reaches the bot, which shares the terminal: just wait for it.
+    previous[signal.SIGINT] = signal.signal(signal.SIGINT, lambda *_: None)
+    try:
+        process = subprocess.Popen(args, env=env, cwd=ROOT)
+        return process.wait()
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Jev con 1Password: paper o testnet, sin secretos en archivos.")
-    parser.add_argument("command", nargs="?", choices=("doctor", "paper", "live"), default="doctor")
+    parser.add_argument("command", nargs="?", choices=COMMANDS, default="doctor")
     parser.add_argument("--max-iterations", type=int)
     parser.add_argument("--timeframe")
+    parser.add_argument("--capital", type=float, help="trend: monto simulado a repartir entre los pares")
     args = parser.parse_args(argv)
     if args.max_iterations is not None and args.max_iterations < 1:
         parser.error("--max-iterations debe ser positivo")
     if args.command == "doctor" and args.max_iterations is not None:
         parser.error("doctor no admite --max-iterations")
+    if args.command.startswith("trend") and args.timeframe:
+        parser.error("la estrategia de tendencia siempre usa velas de 1d")
+    if args.capital is not None and (not args.command.startswith("trend") or not 0 < args.capital < float("inf")):
+        parser.error("--capital es un monto positivo y sólo se usa con trend o trend-testnet")
     try:
         op = shutil.which("op")
         if not op:
@@ -131,8 +174,8 @@ def main(argv: list[str] | None = None) -> int:
         validate_references(path, args.command)
         env = service_environment(op, args.command)
         try:
-            return subprocess.call(run_command(op, path, args.command, iterations=args.max_iterations,
-                                               timeframe=args.timeframe), env=env, cwd=ROOT)
+            return supervise(run_command(op, path, args.command, iterations=args.max_iterations,
+                                         timeframe=args.timeframe, capital=args.capital), env)
         finally:
             env.pop("OP_SERVICE_ACCOUNT_TOKEN", None)
     except SetupError as exc:

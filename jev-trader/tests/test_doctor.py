@@ -8,7 +8,7 @@ import httpx2
 import typesafe_sdk as ts
 
 from jev.cli import main
-from jev.config import Settings
+from jev.config import Settings, load_settings
 from jev.doctor import FAIL, OK, SKIP, WARN, run_checks
 from jev.models import Candle, MarketDataError
 
@@ -66,6 +66,12 @@ def test_rules_engine_does_not_need_jev():
     checks = by_name(run_checks(Settings(engine="rules"), {}, online=False))
     assert checks["Clave de Jev"].status == SKIP
     assert checks["Red"].status == SKIP
+
+
+def test_trend_engine_runs_without_jev_and_says_what_is_lost():
+    checks = run_checks(load_settings(env={}, engine="trend"), {}, online=False)
+    key = next(c for c in checks if c.name == "Clave de Jev")
+    assert key.status == SKIP and "opcional" in key.detail
 
 
 def test_rejected_key_and_unknown_model_are_reported():

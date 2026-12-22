@@ -554,3 +554,79 @@ def test_cooldown_blocks_exactly_n_decisions_after_the_exit(exit_offset):
     exit_position(p, 100.0, exit_candle + exit_offset)
     blocked = [not r.evaluate(buy_decision(), view(), snap(ts=exit_candle + k * M5), p).approved for k in range(5)]
     assert blocked == [True, True, True, False, False]  # cooldown_candles=3
+
+
+# ---------------------------------------------------------------------------- target weight (trend engine)
+
+
+TREND_CFG = RiskConfig(max_position_pct=100.0, max_daily_loss_pct=10.0, max_drawdown_pct=30.0, cooldown_candles=0)
+
+
+def target(weight: float, action: Action = Action.BUY, confidence: float = 0.11) -> Decision:
+    return Decision(action=action, confidence=confidence, target_weight=weight, reasoning="trend", source="trend")
+
+
+def test_target_buy_is_sized_by_weight_at_the_current_price():
+    # The daily close (100) can be hours old: the order uses the market price (125).
+    verdict = rm(TREND_CFG).evaluate(target(0.4), view(price=125.0), snap(100.0), portfolio(), price=125.0)
+    assert verdict.approved and verdict.order.side is Side.BUY
+    assert verdict.order.quantity == pytest.approx(0.4 * 1000 / 125)
+    assert verdict.order.reference_price == 125.0
+    assert verdict.stop_loss is None and verdict.take_profit is None  # exits are the engine's, on the close
+
+
+def test_target_ignores_confidence_and_cooldown_but_not_the_position_limit_and_the_cash():
+    assert rm(replace(TREND_CFG, min_confidence=0.9)).evaluate(target(0.4), view(), snap(), portfolio()).approved
+    capped = rm(replace(TREND_CFG, max_position_pct=25.0)).evaluate(target(0.8), view(), snap(), portfolio())
+    assert capped.order.quantity == pytest.approx(2.5)
+    full = rm(TREND_CFG).evaluate(target(1.0), view(), snap(), portfolio())
+    assert full.order.quantity * 100.0 * 1.0015 < 1000.0  # fees and slippage still fit in the cash
+
+
+def test_target_increase_adds_only_the_difference():
+    verdict = rm(TREND_CFG).evaluate(target(0.5), view(cash=800.0, base=2.0), snap(), holding(2.0))
+    assert verdict.approved and verdict.order.quantity == pytest.approx(3.0)
+
+
+def test_target_reduction_sells_the_difference_and_zero_sells_everything():
+    held = view(cash=600.0, base=4.0)
+    less = rm(TREND_CFG).evaluate(target(0.3, Action.SELL), held, snap(), holding(4.0))
+    assert less.order.side is Side.SELL and less.order.quantity == pytest.approx(1.0)
+    out = rm(TREND_CFG).evaluate(target(0.0, Action.SELL), held, snap(), holding(4.0))
+    assert out.order.quantity == pytest.approx(4.0)
+
+
+def test_target_never_leaves_an_unsellable_remainder_nor_sends_a_tiny_order():
+    held = view(cash=980.0, base=0.2)  # 20 USDT
+    rest = rm(TREND_CFG).evaluate(target(0.009, Action.SELL), held, snap(), holding(0.2))
+    assert rest.order.quantity == pytest.approx(0.2)  # 9 USDT would be below the 10 USDT minimum
+    tiny = rm(TREND_CFG).evaluate(target(0.015, Action.SELL), held, snap(), holding(0.2))
+    assert not tiny.approved and "min notional" in tiny.reasons[0]
+    small = rm(TREND_CFG).evaluate(target(0.005), view(), snap(), portfolio())
+    assert not small.approved and "min notional" in small.reasons[0]
+
+
+def test_target_kill_switch_and_trade_limit_block_increases_but_never_reductions():
+    halted = holding(4.0)
+    halted.halt("max_drawdown")
+    held = view(cash=600.0, base=4.0)
+    assert not rm(TREND_CFG).evaluate(target(0.9), held, snap(), halted).approved
+    assert rm(TREND_CFG).evaluate(target(0.0, Action.SELL), held, snap(), halted).approved
+    busy = replace(TREND_CFG, max_trades_per_day=1)  # holding() already counts one fill today
+    assert not rm(busy).evaluate(target(0.9), held, snap(), holding(4.0)).approved
+    assert rm(busy).evaluate(target(0.0, Action.SELL), held, snap(), holding(4.0)).approved
+
+
+def test_target_rejects_what_contradicts_the_position():
+    assert not rm(TREND_CFG).evaluate(target(0.0, Action.SELL), view(), snap(), portfolio()).approved
+    held = view(cash=600.0, base=4.0)
+    assert not rm(TREND_CFG).evaluate(target(0.5, Action.SELL), held, snap(), holding(4.0)).approved
+    assert not rm(TREND_CFG).evaluate(target(0.2), held, snap(), holding(4.0)).approved
+    assert not rm(TREND_CFG).evaluate(target(0.5), view(equity=0.0, cash=0.0), snap(), portfolio()).approved
+
+
+@pytest.mark.parametrize("weight", [math.nan, math.inf, -1.0, 5.0])
+def test_target_weight_out_of_range_never_exceeds_the_equity(weight):
+    verdict = rm(TREND_CFG).evaluate(target(weight), view(), snap(), portfolio())
+    if verdict.approved:
+        assert 0 < verdict.order.quantity * 100.0 <= 1000.0

@@ -357,3 +357,17 @@ def test_default_hybrid_engine_trades_when_jev_confirms():
     assert result.metrics.num_trades > 0
     assert result.metrics.llm_calls == asked["flat"] + asked["holding"]
     assert result.metrics.llm_cost_usd == pytest.approx(result.metrics.llm_calls * 500 * 0.042 / 1e6)
+
+
+def test_trend_backtest_never_asks_the_model_nor_warns_about_contamination(tmp_path, monkeypatch, capsys):
+    from jev.brain import factory
+    from jev.cli import main
+    from jev.market.csv_source import save_candles
+    from jev.market.synthetic import SyntheticMarket
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TYPESAFE_API_KEY", "test-key")
+    monkeypatch.setattr(factory, "_jev", lambda *a: pytest.fail("a backtest must not consult Jev"))
+    save_candles(tmp_path / "d.csv", SyntheticMarket(seed=2, timeframe="1d", initial_history=0).generate(140))
+    assert main(["backtest", "--source", "csv", "--csv", "d.csv", "--engine", "trend", "--report", "r.html"]) == 0
+    assert "Contaminación" not in capsys.readouterr().out

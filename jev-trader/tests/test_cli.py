@@ -319,3 +319,164 @@ def test_decide_with_the_jev_engine_without_key_is_a_clean_fallback(monkeypatch,
     captured = capsys.readouterr()
     assert "Motor        jev" in captured.out and "HOLD" in captured.out and "fuente fallback" in captured.out
     assert "TYPESAFE_API_KEY" in captured.err and "Traceback" not in captured.err
+
+
+# ---------------------------------------------------------------------------- trend, health, skill
+
+
+class DailyMarket:
+    """A year and a half of daily candles in a steady uptrend; the clock is the last close."""
+
+    DAY = 86_400_000
+
+    def __init__(self, days: int = 500) -> None:
+        import time
+
+        from jev.models import Candle
+
+        first = int(time.time() * 1000) // self.DAY * self.DAY - days * self.DAY
+        closes = [100.0 * 1.01 ** i * (1.02 if i % 2 else 1.0) for i in range(days)]
+        self.candles = [Candle(timestamp=first + i * self.DAY, open=c, high=c * 1.01, low=c * 0.99, close=c, volume=1.0)
+                        for i, c in enumerate(closes)]
+
+    def fetch_candles(self, symbol, timeframe, limit):
+        assert timeframe == "1d"
+        return self.candles[-limit:]
+
+    def fetch_last_price(self, symbol):
+        return self.candles[-1].close
+
+    def download_history(self, symbol, timeframe, since, until):
+        return [c for c in self.candles if since <= c.timestamp < until]
+
+
+@pytest.fixture
+def daily(monkeypatch):
+    market = DailyMarket()
+    monkeypatch.setattr(cli, "_public_market", lambda settings: market)
+    monkeypatch.setenv("JEV_TREND_SHADOW", "none")
+    return market
+
+
+def test_trend_paper_trades_every_pair_with_its_share_and_resumes(tmp_path, capsys, daily):
+    assert main(["trend", "--max-iterations", "1"]) == 0
+    out = capsys.readouterr().out
+    assert "TENDENCIA DIARIA" in out and "PAPER" in out and "500,00 USDT por par" in out
+    for pair in ("btcusdt", "ethusdt"):
+        with Journal(str(tmp_path / f"jev_trend_{pair}.sqlite3")) as j:
+            fills = j.fills()
+            assert len(fills) == 1 and fills[0]["quantity"] * fills[0]["price"] < 500.0
+    assert main(["trend", "--max-iterations", "1"]) == 0  # same candle: nothing to do
+    assert "no_new_candle" in capsys.readouterr().out
+    assert main(["health"]) == 0
+    assert "Todo en orden." in capsys.readouterr().out
+
+
+def test_trend_capital_and_pairs_can_be_chosen(tmp_path, capsys, daily):
+    assert main(["trend", "--symbols", "sol/usdt", "--capital", "200", "--max-iterations", "1"]) == 0
+    assert "SOL/USDT · PAPER (dinero simulado) · 200,00 USDT por par" in capsys.readouterr().out
+    assert [p.name for p in tmp_path.glob("*.sqlite3")] == ["jev_trend_solusdt.sqlite3"]
+    for bad in ("0", "-5", "nan", "inf", "x"):
+        assert main(["trend", "--capital", bad]) == 2
+
+
+def test_trend_warns_about_a_position_in_a_pair_no_longer_traded(capsys, daily):
+    assert main(["trend", "--max-iterations", "1"]) == 0
+    capsys.readouterr()
+    assert main(["trend", "--symbols", "BTC/USDT", "--max-iterations", "1"]) == 0
+    err = capsys.readouterr().err
+    assert "NO gestiona" in err and "ETH/USDT" in err
+
+
+def test_trend_testnet_needs_keys_and_capital(monkeypatch, capsys, daily):
+    assert main(["trend", "--testnet", "--capital", "1000"]) == 2
+    assert "JEV_API_KEY" in capsys.readouterr().err
+    monkeypatch.setenv("JEV_API_KEY", "test-key")
+    monkeypatch.setenv("JEV_API_SECRET", "test-secret")
+    assert main(["trend", "--testnet"]) == 2
+    assert "--capital" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("mainnet", [False, True])
+def test_trend_has_no_path_to_mainnet(monkeypatch, tmp_path, capsys, daily, mainnet):
+    """Even with every mainnet switch on, orders go to the testnet; signals come from the real market."""
+    from jev.config import LIVE_CONFIRM_PHRASE
+    from jev.execution import ccxt_broker
+    from jev.execution.paper import PaperBroker
+
+    built = []
+
+    def broker(pair, **kwargs):
+        built.append(kwargs)
+        return PaperBroker(pair, 10_000.0, 0.1, 0.0)
+
+    monkeypatch.setattr(ccxt_broker, "CcxtBroker", broker)
+    monkeypatch.setenv("JEV_API_KEY", "test-key")
+    monkeypatch.setenv("JEV_API_SECRET", "test-secret")
+    if mainnet:
+        monkeypatch.setenv("JEV_MODE", "live")
+        monkeypatch.setenv("JEV_USE_TESTNET", "false")
+        monkeypatch.setenv("JEV_LIVE_CONFIRM", LIVE_CONFIRM_PHRASE)
+    assert main(["trend", "--testnet", "--capital", "1000", "--max-iterations", "1"]) == 0
+    assert "TESTNET" in capsys.readouterr().out
+    assert len(built) == 2 and all(k["use_testnet"] is True and not k.get("allow_mainnet") for k in built)
+    with Journal(str(tmp_path / "jev_trend_testnet_btcusdt.sqlite3")) as j:
+        assert j.state_keys("engine:") == ["engine:live:testnet:binance:BTC/USDT:1d"]
+        fill = j.fills()[0]
+        assert fill["quantity"] * fill["price"] < 500.0  # its share, not the 10,000 in the account
+
+
+def test_live_refuses_the_trend_engine(monkeypatch, capsys):
+    monkeypatch.setenv("JEV_MODE", "live")
+    monkeypatch.setenv("JEV_API_KEY", "test-key")
+    monkeypatch.setenv("JEV_API_SECRET", "test-secret")
+    assert main(["live", "--engine", "trend"]) == 2
+    assert "jev trend --testnet" in capsys.readouterr().err
+
+
+def test_health_fails_and_notifies_when_a_session_stopped(monkeypatch, capsys, daily):
+    from jev import health
+
+    sent = []
+    monkeypatch.setattr(health, "notify", lambda message: sent.append(message) or True)
+    assert main(["health", "--notify"]) == 1 and len(sent) == 1  # nothing is running here
+    assert main(["trend", "--max-iterations", "1"]) == 0
+    assert main(["health", "--notify"]) == 0 and len(sent) == 1
+    real = health.time.time()
+    monkeypatch.setattr(health.time, "time", lambda: real + 5 * 86_400)
+    assert main(["health"]) == 1 and len(sent) == 1  # only --notify notifies
+    assert main(["health", "--notify"]) == 1 and len(sent) == 2
+    assert "atrasado" in sent[1] and "BTC/USDT" in sent[1]
+    assert main(["health", "--journal", "missing.sqlite3"]) == 1
+
+
+def test_skill_reads_a_journal_without_forecasts(capsys, daily):
+    assert main(["trend", "--max-iterations", "1"]) == 0
+    capsys.readouterr()
+    assert main(["skill", "--journal", "jev_trend_btcusdt.sqlite3"]) == 0
+    assert "FALTAN DATOS" in capsys.readouterr().out
+    assert main(["skill", "--journal", "missing.sqlite3"]) == 2
+
+
+def test_skill_refuses_to_mix_timeframes(tmp_path, capsys, daily):
+    assert main(["trend", "--max-iterations", "1"]) == 0
+    assert main(["paper", "--synthetic", "--fast", "--max-iterations", "2", "--engine", "rules", "--timeframe", "1h",
+                 "--journal", "hourly.sqlite3"]) == 0
+    capsys.readouterr()
+    assert main(["skill", "--journal", "jev_trend_btcusdt.sqlite3", "--journal", "hourly.sqlite3"]) == 2
+    assert "timeframes" in capsys.readouterr().err
+
+
+def test_a_session_already_running_is_never_doubled(tmp_path, capsys, daily):
+    from jev.lock import lock_journal
+
+    running = lock_journal(str(tmp_path / "jev_trend_ethusdt.sqlite3"))
+    assert main(["trend", "--max-iterations", "1"]) == 1
+    assert "ya hay otro bot" in capsys.readouterr().err
+    running.close()
+    assert main(["trend", "--max-iterations", "1"]) == 0
+    running = lock_journal(str(tmp_path / "paper.sqlite3"))
+    argv = ["paper", "--synthetic", "--fast", "--max-iterations", "1", "--engine", "rules", "--journal", str(tmp_path / "paper.sqlite3")]
+    assert main(argv) == 1
+    running.close()
+    assert main(argv) == 0

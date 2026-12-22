@@ -151,14 +151,21 @@ class RiskManager:
         view: PortfolioView,
         snapshot: MarketSnapshot,
         portfolio: Portfolio,
+        *,
+        price: float | None = None,
     ) -> RiskVerdict:
-        """Approve (with a sized order) or reject a decision, with human-readable reasons."""
+        """Approve (with a sized order) or reject a decision, with human-readable reasons.
+
+        ``price``: current market price (default: the decision close). Only target-weight
+        decisions use it: on daily candles the last close can be hours old."""
         if decision.action is Action.HOLD:
             return _reject("HOLD: nothing to do")
         problem = self._invalid_inputs(decision, view, snapshot, portfolio)
         if problem:
             logger.warning("risk rejected %s: %s", decision.action.value, problem)
             return _reject(problem)
+        if decision.target_weight is not None:
+            return self._evaluate_target(decision, view, snapshot, portfolio, price or snapshot.price)
         if decision.action is Action.BUY:
             return self._evaluate_buy(decision, view, snapshot, portfolio)
         return self._evaluate_sell(decision, view, snapshot, portfolio)
@@ -169,6 +176,7 @@ class RiskManager:
         numbers = {
             "confidence": decision.confidence,
             "size_pct": decision.size_pct,
+            "target_weight": decision.target_weight,
             "stop_loss_pct": decision.stop_loss_pct,
             "take_profit_pct": decision.take_profit_pct,
             "price": snapshot.price,
@@ -185,7 +193,71 @@ class RiskManager:
             return f"snapshot symbol {snapshot.symbol} does not match portfolio symbol {portfolio.symbol}"
         return None
 
+    # ------------------------------------------------------------------ target weight
+
+    def _evaluate_target(
+        self, decision: Decision, view: PortfolioView, snapshot: MarketSnapshot, portfolio: Portfolio, price: float
+    ) -> RiskVerdict:
+        """Order that moves the position to ``decision.target_weight`` of equity.
+
+        Increases obey the kill switch, the daily trade limit, the maximum position and the
+        cash; reductions are always allowed. There is no stop: the engine sizes by volatility
+        and takes its exits on the candle close.
+        """
+        cfg = self.config
+        equity = view.equity
+        if equity <= 0 or not math.isfinite(price) or price <= 0:
+            return _reject(f"cannot size: equity {equity:.2f} {view.quote_currency}, price {price}")
+        weight = min(max(decision.target_weight or 0.0, 0.0), cfg.max_position_pct / 100.0)
+        delta = weight * equity - view.position_value
+        if decision.action is Action.BUY:
+            return self._increase(decision, view, snapshot, portfolio, price, weight, delta)
+        held = portfolio.managed_qty(view.base_qty)
+        if held <= 0:
+            return _reject("no position to reduce (spot long-only)")
+        if delta >= 0:
+            return _reject(f"position {view.position_value / equity:.1%} is not above the target {weight:.1%}")
+        quantity = min(-delta / price, held)
+        if weight <= 0 or (held - quantity) * price < cfg.min_order_notional * PARTIAL_SELL_MARGIN:
+            quantity = held  # full exit, or the remainder could not be sold later
+        elif quantity * price < cfg.min_order_notional:
+            return _reject(f"rebalance of {quantity * price:.2f} {view.quote_currency} below min notional "
+                           f"{cfg.min_order_notional:.2f}")
+        return self._target_order(decision, view, portfolio, price, weight, Side.SELL, quantity)
+
+    def _increase(
+        self, decision: Decision, view: PortfolioView, snapshot: MarketSnapshot, portfolio: Portfolio, price: float,
+        weight: float, delta: float,
+    ) -> RiskVerdict:
+        cfg = self.config
+        halt = portfolio.active_halt(snapshot.timestamp)
+        if halt:
+            return _reject(f"trading halted by kill switch ({halt})")
+        trades = portfolio.trades_on(snapshot.timestamp)
+        if trades >= cfg.max_trades_per_day:
+            return _reject(f"daily trade limit reached ({trades}/{cfg.max_trades_per_day} fills today)")
+        value = min(delta, self._cash_cap(view))
+        if value < cfg.min_order_notional:
+            return _reject(f"order value {max(value, 0.0):.2f} {view.quote_currency} below min notional "
+                           f"{cfg.min_order_notional:.2f}")
+        return self._target_order(decision, view, portfolio, price, weight, Side.BUY, value / price)
+
+    @staticmethod
+    def _target_order(
+        decision: Decision, view: PortfolioView, portfolio: Portfolio, price: float, weight: float, side: Side,
+        quantity: float,
+    ) -> RiskVerdict:
+        note = f"position {view.position_value / view.equity:.1%} -> {weight:.1%} of equity"
+        reason = (f"{side.value.upper()} {decision.source}: {note}, {quantity:.8g} {view.base_currency} "
+                  f"~{quantity * price:.2f} {view.quote_currency} | {_short(decision.reasoning)}")
+        order = OrderRequest(symbol=portfolio.symbol, side=side, quantity=quantity, reference_price=price, reason=reason)
+        return RiskVerdict(approved=True, order=order, reasons=[note])
+
     # ------------------------------------------------------------------ BUY
+
+    def _cash_cap(self, view: PortfolioView) -> float:
+        """Most quote a BUY may spend, leaving room for fees, slippage and price moves."""
+        return max(view.cash, 0.0) / (1.0 + self.fee_pct / 100.0 + self.slippage_pct / 100.0) * CASH_BUFFER
 
     def _evaluate_buy(
         self, decision: Decision, view: PortfolioView, snapshot: MarketSnapshot, portfolio: Portfolio
@@ -290,8 +362,7 @@ class RiskManager:
         ]
         if 0 < decision.size_pct < 1:
             caps.append((f"engine size {decision.size_pct:.2f} of equity", decision.size_pct * equity))
-        cash_cap = max(view.cash, 0.0) / (1.0 + self.fee_pct / 100.0 + self.slippage_pct / 100.0) * CASH_BUFFER
-        caps.append(("available cash", cash_cap))
+        caps.append(("available cash", self._cash_cap(view)))
         binding, value = min(caps, key=lambda cap: cap[1])
         return max(value, 0.0), binding, risk_amount
 

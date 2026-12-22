@@ -9,6 +9,7 @@ __pycache__/
 *.sqlite3-journal
 *.sqlite3-wal
 *.sqlite3-shm
+*.sqlite3.lock
 reports/
 *.egg-info/
 build/

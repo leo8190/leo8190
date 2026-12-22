@@ -1,5 +1,45 @@
 # Jev Trader · Estado
 
+## Ahora — 22/12/2026, 18:00 ART
+
+- **Corre solo** con launchd, en simulación: `com.leonardo.jevtrader.trend` (paper, 1.000 USDT simulados), `.trend-testnet` (1.000 USDT de prueba) y `.health` (control diario a las 10:00 y al iniciar sesión, avisa si algo se paró). Decide una vez por día, al cierre de las 21:00 ART.
+- Revisar: `.venv/bin/jev health`. Logs: `logs/trend.log`, `logs/trend_testnet.log`, `logs/health.log`.
+- Detener: `launchctl bootout gui/$(id -u)/com.leonardo.jevtrader.trend` (y `.trend-testnet`, `.health`). Activar: `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.leonardo.jevtrader.trend.plist`.
+- **Dinero real: no.** `jev trend` no tiene ese modo, y la estrategia todavía no lo justifica (abajo).
+
+### Por qué se cambió la estrategia
+
+| Qué se midió | Resultado |
+|---|---|
+| Paper 1h (reglas + Jev), 01/10 al 22/12 | 22 operaciones, 4 ganadoras, **−23,26 USDT** sobre 1.000. Se perdió el 17 % de las velas (Mac apagada o error de red) |
+| Testnet 1h, 09/10 al 22/12 | 19 operaciones, 4 ganadoras, −3,08 USDT sobre 100. 10 de sus 11 stops fueron falsos: la testnet tiene precios que no existieron |
+| Reglas 1h, historia real 2020-2026 (`jev evaluate`) | BTC −0,24 % y ETH −0,22 % por operación después de costos: **pierden** |
+| 1.441 pronósticos de Jev en vivo (`jev skill`) | AUC 0,48 (0,38 a 0,56): **no acierta** |
+
+Se escribió el protocolo antes de mirar resultados (diseño hasta 2022, validación 2023-2024, examen 2025-2026 una sola vez) y se compararon 15 variantes publicadas de tendencia. Quedó un ensamble de rupturas diarias en BTC y ETH con tamaño por volatilidad.
+
+| Período | Estrategia nueva | Comprar y mantener |
+|---|---:|---:|
+| 2018-2026 | +191,6 % (13,7 % anual), caída máx. 15,2 % | +491,0 %, caída máx. 76,8 % |
+| **Examen: 2025-2026** | **−4,6 %**, caída máx. 15,1 % | −54,1 %, caída máx. 68,7 % |
+
+- **No pasó el criterio fijado de antemano** (no perder en 2025-2026 con costos dobles): perdió 6,4 %. Entra como candidata en simulación, no como estrategia aprobada. No hay que elegir otra mirando 2025-2026: ese examen ya se usó.
+- Desde el 01/10/2026 habría perdido 4,9 %, más que el bot anterior (2,3 %).
+- Jev pasó de confirmar compras a **observador**: su pronóstico diario se guarda, sin voto.
+- Decisión pendiente para fines de 2027, con un año de paper: confirmarla o descartarla.
+
+### Cambios de esta versión
+
+- `jev trend`, `jev health`, `jev skill`, `jev evaluate --engine trend` y los modos `trend` y `trend-testnet` de `jev.secure`.
+- Un error de red ya no pierde la vela: se reintenta hasta que vuelve (en paper 1h habían sido 30 velas).
+- **Defecto corregido:** dos señales de parada seguidas trababan el bot para siempre, y al reiniciar quedaba vivo junto al nuevo. Ahora la parada es segura, el lanzador espera al bot y un journal admite un solo proceso.
+- Las sesiones viejas de 1h quedaron detenidas y sin posición. Journals intactos; sus LaunchAgents están como `*.plist.disabled`.
+- Reiniciado el 22/12 en paper y testnet: retoma el estado, sin órdenes duplicadas. Primera compra: ETH, 4,6 % del capital de su par (paper a 1.519,25; testnet a 1.478,01).
+
+---
+
+## Historial
+
 Verificado: 2026-10-05T19:01:54.231027-03:00 (Argentina). Rama: `claude/jeb-crypto-trading-app-vp8iqt`.
 
 ## Confirmado

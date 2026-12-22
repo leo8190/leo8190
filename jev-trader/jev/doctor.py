@@ -57,6 +57,8 @@ def check_jev_key(settings: Settings, env: Mapping[str, str]) -> Check:
     if needed:
         return Check("Clave de Jev", FAIL,
                      f"falta TYPESAFE_API_KEY; el motor {settings.engine} nunca va a comprar (todo HOLD)")
+    if settings.engine == "trend" and settings.trend_shadow == "jev":
+        return Check("Clave de Jev", SKIP, "opcional: sin TYPESAFE_API_KEY no se guardan los pronósticos de Jev")
     return Check("Clave de Jev", SKIP, f"el motor {settings.engine} no usa Jev")
 
 

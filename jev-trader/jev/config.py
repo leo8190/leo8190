@@ -16,11 +16,23 @@ from .models import ConfigError
 LIVE_CONFIRM_PHRASE = "YES_I_ACCEPT_REAL_MONEY_RISK"
 DEFAULT_JEV_MODEL = "jev-latest"
 DEFAULT_CLAUDE_MODEL = "claude-haiku-4-5"
-ENGINES = ("hybrid", "jev", "rules", "claude")
+ENGINES = ("hybrid", "jev", "rules", "claude", "trend")
+SHADOWS = ("jev", "none")
 CONFIRMERS = ("jev", "claude")
 MODES = ("paper", "live")
 _TRUE = {"1", "true", "yes", "y", "on", "si", "sí"}
 _FALSE = {"0", "false", "no", "n", "off"}
+
+
+# The trend engine is a daily strategy that sizes by volatility, not by a stop: the intraday
+# timeframe, history and limits (25 % position, 10 % drawdown) would silently break it. It has
+# its own values, and only JEV_TREND_<LIMIT> variables change its limits. Its kill switches sit
+# ~1.5x beyond its worst day (-6.1 %) and drawdown (-19.5 %) per coin in 2018-2026: they are a
+# safety net for something never seen, not part of the strategy.
+TREND_TIMEFRAME = "1d"
+TREND_HISTORY_CANDLES = 999  # one exchange request; enough to rebuild the 360-day model's state
+TREND_MIN_HISTORY = 500
+TREND_RISK = {"max_position_pct": 100.0, "max_daily_loss_pct": 10.0, "max_drawdown_pct": 30.0, "cooldown_candles": 0}
 
 
 def _bool(value: str) -> bool:
@@ -67,6 +79,9 @@ class Settings:
     jev_model: str = DEFAULT_JEV_MODEL
     jev_timeout_s: float = 3.0
     jev_price_per_mtok_input: float = 0.042  # USD; Jev output tokens are free
+    symbols: str = "BTC/USDT,ETH/USDT"  # `jev trend`: pairs traded together, equal share of the capital
+    trend_vol_target_pct: float = 25.0  # annualized volatility a full trend position is scaled to
+    trend_shadow: str = "jev"  # engine asked for a journaled forecast without a vote: jev | none
     claude_model: str = DEFAULT_CLAUDE_MODEL
     claude_timeout_s: float = 8.0
     claude_max_tokens: int = 400
@@ -100,6 +115,10 @@ class Settings:
     def quote_currency(self) -> str:
         return self.symbol.split("/")[1]
 
+    @property
+    def symbol_list(self) -> list[str]:
+        return [s.strip().upper() for s in self.symbols.split(",") if s.strip()]
+
     def validate(self) -> "Settings":
         if self.mode not in MODES:
             raise ConfigError(f"JEV_MODE must be one of {MODES}, got {self.mode!r}")
@@ -111,6 +130,17 @@ class Settings:
             )
         if "/" not in self.symbol:
             raise ConfigError(f"JEV_SYMBOL must look like BASE/QUOTE, got {self.symbol!r}")
+        pairs = self.symbol_list
+        if (not pairs or len(set(pairs)) != len(pairs) or any(len([x for x in p.split("/") if x]) != 2 for p in pairs)
+                or len({p.split("/")[1] for p in pairs}) != 1):
+            raise ConfigError(f"JEV_SYMBOLS must be different BASE/QUOTE pairs with one quote, got {self.symbols!r}")
+        if self.trend_shadow not in SHADOWS:
+            raise ConfigError(f"JEV_TREND_SHADOW must be one of {SHADOWS}, got {self.trend_shadow!r}")
+        if self.engine == "trend" and (
+            self.timeframe != TREND_TIMEFRAME or self.history_candles < TREND_MIN_HISTORY
+        ):
+            raise ConfigError(f"the trend engine only works on {TREND_TIMEFRAME} candles with at least "
+                              f"{TREND_MIN_HISTORY} of history (got {self.timeframe}, {self.history_candles})")
         if self.is_live:
             if not self.api_key or not self.api_secret:
                 raise ConfigError("Live trading requires JEV_API_KEY and JEV_API_SECRET")
@@ -140,6 +170,7 @@ class Settings:
             (self.max_ai_cost_usd_per_day >= 0, "JEV_MAX_AI_COST_USD_PER_DAY must be >= 0"),
             (self.hybrid_heartbeat_candles >= 0, "JEV_HYBRID_HEARTBEAT_CANDLES must be >= 0 (0 = auto)"),
             (self.history_candles >= 60, "JEV_HISTORY_CANDLES must be >= 60"),
+            (0 < self.trend_vol_target_pct <= 100, "JEV_TREND_VOL_TARGET_PCT must be in (0, 100]"),
             (self.paper_start_cash > 0, "JEV_PAPER_START_CASH must be > 0"),
             (self.live_max_capital >= 0, "JEV_LIVE_MAX_CAPITAL must be >= 0 (0 = whole free balance)"),
             (0 <= self.fee_pct < 5, "JEV_FEE_PCT must be in [0, 5)"),
@@ -208,6 +239,9 @@ _SETTINGS_ENV = {
     "ai_max_retries": "JEV_AI_MAX_RETRIES",
     "max_ai_cost_usd_per_day": "JEV_MAX_AI_COST_USD_PER_DAY",
     "history_candles": "JEV_HISTORY_CANDLES",
+    "symbols": "JEV_SYMBOLS",
+    "trend_vol_target_pct": "JEV_TREND_VOL_TARGET_PCT",
+    "trend_shadow": "JEV_TREND_SHADOW",
     "paper_start_cash": "JEV_PAPER_START_CASH",
     "live_max_capital": "JEV_LIVE_MAX_CAPITAL",
     "fee_pct": "JEV_FEE_PCT",
@@ -234,8 +268,14 @@ def _field_types(cls) -> dict[str, type]:
     return {f.name: type(getattr(defaults, f.name)) for f in fields(cls)}
 
 
-def load_settings(env: dict[str, str] | None = None, dotenv_path: str | None = ".env") -> Settings:
-    """Build validated Settings from ``env`` (defaults to os.environ + .env file)."""
+def load_settings(
+    env: dict[str, str] | None = None, dotenv_path: str | None = ".env", engine: str | None = None
+) -> Settings:
+    """Build validated Settings from ``env`` (defaults to os.environ + .env file).
+
+    ``engine`` overrides JEV_ENGINE. With the trend engine the timeframe and history are fixed
+    and the risk limits come from TREND_RISK and JEV_TREND_<LIMIT>, never from the intraday ones.
+    """
     if env is None:
         merged = load_dotenv(dotenv_path) if dotenv_path else {}
         merged.update(os.environ)
@@ -246,11 +286,16 @@ def load_settings(env: dict[str, str] | None = None, dotenv_path: str | None = "
     for attr, var in _SETTINGS_ENV.items():
         if var in env and env[var] != "":
             kwargs[attr] = _coerce(env[var], types[attr], var)
+    if engine:
+        kwargs["engine"] = engine
+    trend = kwargs.get("engine") == "trend"
+    if trend:
+        kwargs.update(timeframe=TREND_TIMEFRAME, history_candles=TREND_HISTORY_CANDLES)
 
     risk_types = _field_types(RiskConfig)
-    risk_kwargs = {}
+    risk_kwargs = dict(TREND_RISK) if trend else {}
     for attr, target in risk_types.items():
-        var = f"JEV_{attr.upper()}"
+        var = f"JEV_{'TREND_' if trend else ''}{attr.upper()}"
         if var in env and env[var] != "":
             risk_kwargs[attr] = _coerce(env[var], target, var)
 

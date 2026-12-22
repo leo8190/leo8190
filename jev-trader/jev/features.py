@@ -161,4 +161,5 @@ def build_snapshot(
         price=last.close,
         indicators=_compute(candles),
         recent_closes=[c.close for c in candles[-recent:]] if recent else [],
+        closes=[c.close for c in candles],
     )
