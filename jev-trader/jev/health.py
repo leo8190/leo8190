@@ -128,6 +128,8 @@ def render_health(sessions: Sequence[SessionHealth]) -> str:
             hold = sum(s.start_equity * s.hold_pct for s in holds) / start if holds else None
             lines.append(f"{mode:<8} {'TOTAL':<10} {format_number(total):>10}  {pct((total / start - 1) * 100):>9}  "
                          f"(comprar y mantener {pct(hold)})")
+        if mode == "testnet":
+            lines.append("         La testnet ejecuta a precios ficticios: su resultado no es una ganancia ni una pérdida.")
     problems = [f"{s.name}: {p}" for s in sessions for p in s.problems]
     lines += [f"PROBLEMA {p}" for p in problems] or ["Todo en orden."]
     return "\n".join(lines)

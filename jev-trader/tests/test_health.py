@@ -114,6 +114,15 @@ def test_total_adds_the_pairs_of_each_mode(tmp_path):
     assert "testnet" in text
 
 
+def test_a_testnet_result_is_never_presented_as_a_profit(tmp_path):
+    # Its orders fill at made-up prices: a BTC bought 17 % below the market is not a gain.
+    paper, testnet = tmp_path / "jev_trend_a.sqlite3", tmp_path / "jev_trend_b.sqlite3"
+    now = session(paper)
+    session(testnet, state_key="live:testnet:binance:BTC/USDT:1d")
+    assert "precios ficticios" in render_health([check_session(testnet, now)])
+    assert "precios ficticios" not in render_health([check_session(paper, now)])
+
+
 def test_notification_text_is_an_argument_and_never_part_of_the_script(monkeypatch):
     calls = []
 

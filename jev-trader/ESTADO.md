@@ -7,6 +7,8 @@
 - Detener: `launchctl bootout gui/$(id -u)/com.leonardo.jevtrader.trend` (y `.trend-testnet`, `.health`). Activar: `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.leonardo.jevtrader.trend.plist`.
 - **Dinero real: no.** `jev trend` no tiene ese modo, y la estrategia todavía no lo justifica (abajo).
 
+- **Primer cierre diario verificado** (22/12, 21:00 ART): BTC y ETH decidieron en paper y en testnet en menos de 25 segundos. BTC compró (paper 0,00098 a 48.106; testnet 0,00097 a 39.732, un precio ficticio) y ETH mantuvo. Un error de red de Binance se reintentó solo.
+
 ### Por qué se cambió la estrategia
 
 | Qué se midió | Resultado |
