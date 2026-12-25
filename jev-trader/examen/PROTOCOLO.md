@@ -55,7 +55,7 @@ Control, no es examen: BTC y ETH desde 2018 y desde 2025, para comprobar que se 
 B y C dan contexto: se informan siempre, y no pueden convertir un A fallido en un "le gana". Si rinde más que mantener
 sólo porque el mercado cayó, se dice así. Los parámetros no se tocan después de ver los resultados.
 
-## Agregado del 25/12/2026, 03:05 ART, todavía sin haber visto ningún resultado
+## Agregado del 25/12/2026, 03:03 ART, todavía sin haber visto ningún resultado
 
 Meta propuesta en el proyecto: **ganarle a comprar y mantener, después de costos, en 3 períodos distintos que no se
 usaron para ajustar.** Los 3 períodos, sin superposición:

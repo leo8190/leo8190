@@ -73,14 +73,20 @@ def split_series(symbol: str, candles: Sequence[Candle], quote_volume: Sequence[
     return [Series(symbol, list(candles[a:b]), list(quote_volume[a:b])) for a, b in zip(cuts, cuts[1:]) if b > a]
 
 
+def _candle(row: dict[str, str]) -> Candle:
+    """Six archived rows are damaged: one close outside its range, five negative base volumes. The exam
+    only uses opens, closes and the quote volume, so those fields are patched and no day is dropped."""
+    o, h, low, c = (float(row[k]) for k in ("open", "high", "low", "close"))
+    return make_candle(int(row["timestamp"]), o, max(o, h, c), min(o, low, c), c, max(float(row["volume"]), 0.0))
+
+
 def load_klines(folder: Path) -> list[Series]:
     out = []
     for path in sorted(folder.glob("*USDT.csv")):
         symbol = f"{path.stem[:-4]}/USDT"
         with path.open(newline="", encoding="utf-8") as fh:
             rows = list(csv.DictReader(fh))
-        candles = [make_candle(int(r["timestamp"]), r["open"], r["high"], r["low"], r["close"], r["volume"])
-                   for r in rows]
+        candles = [_candle(r) for r in rows]
         out += split_series(symbol, candles, [float(r["quote_volume"]) for r in rows])
     return out
 

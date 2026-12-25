@@ -114,9 +114,9 @@ def test_verdict_follows_the_protocol(base, double, expected):
 
 def test_loaders(tmp_path):
     (tmp_path / "SOLUSDT.csv").write_text(
-        "timestamp,open,high,low,close,volume,quote_volume\n0,1,2,1,2,5,8\n86400000,2,3,2,3,5,12\n")
+        "timestamp,open,high,low,close,volume,quote_volume\n0,1,2,1,2,5,8\n86400000,2,2.9,2,3,-5,12\n")
     (s,) = load_klines(tmp_path)
-    assert s.symbol == "SOL/USDT" and s.quote_volume == [8.0, 12.0] and s.candles[1].close == 3
+    assert s.symbol == "SOL/USDT" and s.quote_volume == [8.0, 12.0] and s.candles[1].high == 3
     path = tmp_path / "btc.csv"
     path.write_text("time,PriceUSD\n2010-07-16,\n2010-07-17,0.05\n2010-07-18,0.08\n2010-07-19,0.07\n")
     btc = load_coinmetrics_btc(path)
