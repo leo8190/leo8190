@@ -256,6 +256,7 @@ class _Sleeve:
     price: dict[int, float]
     invested: dict[int, float]
     orders: int
+    halted: bool = False  # the drawdown kill switch stopped it for good
 
 
 def _trend_sleeve(job: tuple[str, list[Candle], Settings, int]) -> _Sleeve:
@@ -269,7 +270,7 @@ def _trend_sleeve(job: tuple[str, list[Candle], Settings, int]) -> _Sleeve:
             qty += fills[i].quantity if fills[i].side.value == "buy" else -fills[i].quantity
             i += 1
         invested[ts] = max(qty, 0.0) * price[ts] / value if value > 0 else 0.0
-    return _Sleeve(equity, price, invested, len(fills))
+    return _Sleeve(equity, price, invested, len(fills), any("'max_drawdown'" in w for w in run.warnings))
 
 
 def sharpe_interval(returns: Sequence[float], periods_per_year: float, block: int = BLOCK_DAYS,
