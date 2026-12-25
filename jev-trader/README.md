@@ -108,6 +108,22 @@ diga otra cosa. Las señales salen del mercado real también ahí: las velas de 
 nunca existieron (10 de los 11 stops que dispararon entre octubre y diciembre de 2026 eran falsos). Por eso la
 testnet sirve para probar el envío de órdenes, no para medir ganancias.
 
+## Auditar cualquier estrategia (`jev.audit`)
+
+```bash
+python -m jev.audit --prices btc_1d.csv --weights estrategia.csv --trials 20
+```
+
+Recibe velas diarias y un CSV `date,weight` (qué fracción de la plata quiere tener invertida después de cada
+cierre). No hace falta contar cómo funciona la estrategia. Ejecuta cada cambio en la apertura siguiente, con
+costos, y contesta **le gana**, **no le gana** o **no demostrado** contra comprar y mantener. Revisa los trucos
+habituales: costos dobles, un solo período bueno, pocos días de suerte, datos del futuro y haber probado muchas
+variantes (`--trials`). Si la ventaja se pierde al actuar un día tarde, nunca dice **le gana**: puede venir de datos
+del futuro. También dice cuántos años de datos harían falta para demostrar la ventaja.
+
+`python -m jev.classics --btc btc_1d.csv --eth eth_1d.csv` aplica un examen igual de estricto a 10 estrategias de
+manual, con parámetros que nadie ajustó.
+
 ## ¿Jev acierta? (`jev skill`)
 
 Cada pronóstico queda guardado antes de que se sepa el resultado, así que el journal es un examen limpio del

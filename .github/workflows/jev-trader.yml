@@ -1,0 +1,32 @@
+name: jev-trader
+
+on:
+  push:
+    paths: ["jev-trader/**", ".github/workflows/jev-trader.yml"]
+  pull_request:
+    paths: ["jev-trader/**", ".github/workflows/jev-trader.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        python: ["3.10", "3.13"]
+    defaults:
+      run:
+        working-directory: jev-trader
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: jev-trader/pyproject.toml
+      - run: pip install -e ".[dev]"
+      - run: python -m pytest
