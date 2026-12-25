@@ -9,7 +9,7 @@ live, en la **testnet** del exchange.
 
 | Estrategia | Evidencia después de costos | Veredicto |
 |---|---|---|
-| `jev trend`: tendencia diaria en BTC y ETH | 2018-2026: +13,7 % anual, caída máxima 15 %. **2025-2026: −4,6 %** (mantener: −54 %) | Candidata, **sin confirmar** |
+| `jev trend`: tendencia diaria en BTC y ETH | 2018-2026: +13,7 % anual, caída máxima 15 %. **2025-2026: −4,6 %** (mantener: −54 %) | **No le gana a mantener** en datos nuevos (1 de 3 períodos, ver abajo) |
 | `rules` en 1h | 2020-2026: −0,24 % (BTC) y −0,22 % (ETH) por operación, en más de 1.500 operaciones por par | **Pierde** |
 | `hybrid` en 1h (reglas + Jev) | Paper del 01/10 al 22/12/2026: 22 operaciones, 4 ganadoras, −2,3 % | Pierde |
 | Pronósticos de Jev en 1h | 1.441 en vivo: no distinguen una compra buena de una mala | **No acierta** |
@@ -94,6 +94,19 @@ trend`):
 - Está invertida en promedio el 16 % del capital. Gana en mercados alcistas largos y pierde de a poco en los
   laterales. En una subida fuerte rinde mucho menos que comprar y mantener.
 - Con 1.000 USDT, el promedio histórico son unos 135 USDT por año, con años negativos. **No es un ingreso.**
+
+### Examen con datos nuevos (25/12/2026)
+
+Con reglas escritas antes de mirar ([protocolo](examen/PROTOCOLO.md)) y datos que no se usaron para ajustar
+([resultados](examen/RESULTADOS.md)), ganó **1 de 3 períodos**: la meta no se cumplió.
+
+| Período | Estrategia | Mantener |
+|---|---:|---:|
+| BTC, julio de 2011 a julio de 2017 | +1.932 % | +21.383 % |
+| 20 monedas por año, 2019 a marzo de 2025 | +79,9 % | +397,7 % |
+| 20 monedas, abril de 2025 a diciembre de 2026 | +0,8 % | −52,8 % |
+
+El que ganó lo ganó por estar casi todo en efectivo durante una caída. Sirve para perder menos, no para ganar más.
 
 ### Límites propios
 

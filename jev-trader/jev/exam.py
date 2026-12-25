@@ -252,11 +252,16 @@ def run_exams(klines: Path, coinmetrics_btc: Path | None, settings: Settings, wo
     bitcoin = [s for s in series if s.symbol == "BTC/USDT"]
     majors = bitcoin + [s for s in series if s.symbol == "ETH/USDT"]
     out: dict = {}
+    done: dict = {}  # B and its cut version share most years
     with ProcessPoolExecutor(max_workers=workers) as pool:
         def exam(name: str, periods: Sequence[tuple[list[Series], date, date]], costs: Sequence[float]) -> None:
             entry: dict = {"coins": {str(a): [s.symbol for s in coins] for coins, a, _ in periods}, "costs": {}}
             for cost in costs:
-                parts = [run_period(pool, coins, a, b, with_cost(settings, cost)) for coins, a, b in periods]
+                for coins, a, b in periods:
+                    key = (tuple(s.symbol for s in coins), a, b, cost)
+                    if key not in done:
+                        done[key] = run_period(pool, coins, a, b, with_cost(settings, cost))
+                parts = [done[tuple(s.symbol for s in coins), a, b, cost] for coins, a, b in periods]
                 result = summarize(chain(parts))
                 if len(parts) > 1:
                     result["periods"] = [summarize(p) for p in parts]

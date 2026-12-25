@@ -1,5 +1,15 @@
 # Jev Trader · Estado
 
+## Examen con datos nuevos — 25/12/2026
+
+- **`jev trend` no le gana a comprar y mantener.** Ganó 1 de 3 períodos no usados para ajustar (meta: 3 de 3). El examen
+  principal (20 monedas, 01/04/2025 → 23/12/2026) da +0,8 % contra −52,8 %, pero con 7,6 % invertido y −0,5 % con costos
+  dobles: **no demostrado**.
+- Protocolo escrito y commiteado antes de los resultados. Detalle y cómo repetirlo: `examen/RESULTADOS.md`.
+- Los datos hasta el 23/12/2026 quedan usados: no sirven para elegir ni reajustar otra estrategia.
+- No cambió el bot. `jev/evaluate.py` sólo suma un campo interno que lee el examen.
+- El historial de Binance se puede leer desde la nube: `examen/descargar.py`.
+
 ## Ahora — 22/12/2026, 17:55 ART
 
 - **Corre solo** con launchd, en simulación: `com.leonardo.jevtrader.trend` (paper, 1.000 USDT simulados), `.trend-testnet` (1.000 USDT de prueba) y `.health` (control diario a las 10:00 y al iniciar sesión, avisa si algo se paró). Decide una vez por día, al cierre de las 21:00 ART.
