@@ -147,6 +147,26 @@ puede comprar, vetar ni vender. Si algún día `jev skill` dice `acierta` con ve
 darle voto; con una ventana de 12 días hace falta alrededor de un año de datos. `JEV_TREND_SHADOW=none` lo
 apaga.
 
+## En la nube (sin tu computadora y sin claves)
+
+```bash
+python -m jev.cloud --state /carpeta/que/no/se/borre
+```
+
+Es `jev trend` en paper (1.000 USDT simulados) para una máquina que se descarta después de cada corrida.
+Baja las velas diarias del archivo público de Binance (el de `data.binance.vision`, verificando su SHA-256),
+decide en orden todas las velas pendientes desde el 21/12/2026 y guarda journals y velas en `--state`. No
+lee variables de entorno ni `.env`: no puede usar claves ni operar en vivo. El archivo publica cada día unas
+horas después del cierre, así que a las 21:20 ART la última vela disponible es la del día anterior; como se
+decide solo con los cierres hasta esa vela y se ejecuta a ese cierre más costos, el resultado no depende de
+cuándo se corra. No mide la demora ni el precio real de una ejecución (para eso está la testnet). Jev no
+participa: no tiene voto y necesita clave.
+
+`estado.txt` dice cuándo fue la última corrida y cómo terminó. Con un archivo ilegible, un día que falta, un
+precio más de 3 veces mayor o menor que el cierre anterior o un journal dañado, no decide nada y lo informa
+ahí. Las velas guardadas son una copia: si se dañan, se bajan de nuevo. Correr una sola a la vez: si dos
+coinciden, la que termina después no guarda nada.
+
 ## Dejarlo corriendo solo (macOS)
 
 Un LaunchAgent lo arranca al iniciar sesión y lo levanta si se cae. Guardá esto como
@@ -221,6 +241,7 @@ launchctl bootout gui/$(id -u)/com.ejemplo.jevtrader.trend                      
 | `jev/lock.py`, `jev/secure.py` | Un solo bot por journal; lanzador con claves de 1Password |
 | `jev/backtest.py` | Backtester sin look-ahead que reutiliza el mismo riesgo, portfolio y broker simulado |
 | `jev/journal.py`, `jev/metrics.py`, `jev/report.py` | Journal, métricas (Sharpe, Sortino, drawdown…) e informe HTML |
+| `jev/cloud.py` | La simulación diaria en la nube, sin claves |
 | `jev/cli.py` | Línea de comandos |
 
 ## Cómo se toma una decisión

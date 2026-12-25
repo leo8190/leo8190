@@ -43,6 +43,13 @@ Se escribió el protocolo antes de mirar resultados (diseño hasta 2022, validac
 - Las sesiones viejas de 1h quedaron detenidas y sin posición. Journals intactos; sus LaunchAgents están como `*.plist.disabled`.
 - Reiniciado el 22/12 en paper y testnet: retoma el estado, sin órdenes duplicadas. Primera compra: ETH, 4,6 % del capital de su par (paper a 1.519,25; testnet a 1.478,01).
 
+### Simulación en la nube — 25/12/2026
+
+- `python -m jev.cloud --state DIR`: la tendencia diaria en paper, sin Mac ni claves, con las velas del archivo oficial de Binance. El estado queda en los archivos del proyecto de Claude (`jev-cloud/`), donde también está `correr.sh`.
+- Verificado con datos reales: velas del 21 al 24/12, total simulado 1.002,19 USDT (+0,22 %; comprar y mantener +7,09 %). Repite la primera compra de BTC de la Mac (0,00098 el 22/12, a 48.058 contra 48.106). Cuatro días no dicen nada sobre la estrategia.
+- La Mac sigue corriendo igual. Su registro y el de la nube son independientes.
+- Revisado por otro hilo, que intentó romperlo con datos raros, huecos, archivos dañados y corridas repetidas o a la vez. Se corrigieron 8 fallas, cada una con su prueba; la más importante: si una corrida fallaba, `estado.txt` seguía diciendo «Todo en orden». Límite conocido: un precio equivocado pero creíble dentro de la copia local de velas no se detecta.
+
 ---
 
 ## Historial
