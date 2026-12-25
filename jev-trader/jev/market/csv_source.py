@@ -10,6 +10,7 @@ from __future__ import annotations
 import csv
 import logging
 import os
+import re
 import tempfile
 from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
@@ -161,7 +162,7 @@ def _row_to_candle(row: list[str], index: dict[str, int]) -> Candle:
 
 def _iso_to_ms(text: str) -> int:
     try:
-        dt = datetime.fromisoformat(text)
+        dt = datetime.fromisoformat(re.sub(r"[zZ]$", "+00:00", text))  # Python 3.10 does not read the Z
     except ValueError:
         raise ValueError(f"timestamp {text!r} is neither int ms nor ISO-8601") from None
     if dt.tzinfo is None:
