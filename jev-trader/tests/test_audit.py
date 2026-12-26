@@ -112,6 +112,12 @@ def test_more_attempts_make_it_harder():
     assert many.alpha_low_pct < one.alpha_low_pct and many.alpha_high_pct > one.alpha_high_pct
 
 
+def test_too_many_attempts_are_refused_instead_of_hanging():
+    candles = market(300)
+    with pytest.raises(au.AuditError, match="como máximo"):
+        au.audit(candles, [1.0] * len(candles), trials=au.MAX_TRIALS + 1)
+
+
 @pytest.mark.parametrize("weights", [[1.5] * 300, [-0.1] * 300, [float("nan")] * 300, [1.0] * 299])
 def test_bad_weights_are_refused(weights):
     with pytest.raises(au.AuditError):

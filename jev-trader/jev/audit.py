@@ -40,6 +40,7 @@ DAYS_PER_YEAR = 365
 BLOCK = 20  # daily returns are resampled in blocks: nearby days are alike
 MIN_DAYS = 180  # below this nothing is ever proven
 PERIODS = 3
+MAX_TRIALS = 10_000  # the resamples grow with the attempts: more than this would look hung
 
 WINS, LOSES, UNPROVEN = "le gana", "no le gana", "no demostrado"
 
@@ -167,6 +168,9 @@ def audit(candles: Sequence[Candle], weights: Sequence[float], cost_pct: float =
     """Judge a series of daily weights. ``trials``: how many variants were tried before this one."""
     if trials < 1:
         raise AuditError("trials tiene que ser 1 o más")
+    if trials > MAX_TRIALS:
+        # Refused rather than capped: a capped number would make the verdict easier to pass.
+        raise AuditError(f"trials puede ser como máximo {MAX_TRIALS}")
     if not (math.isfinite(cost_pct) and 0 <= cost_pct < 50):
         raise AuditError("el costo tiene que estar entre 0 y 50 %")
     if len(candles) < BLOCK * PERIODS:
